@@ -8,6 +8,7 @@ order goes out: a trade still waiting with that stamp is recovered by client id,
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -95,6 +96,8 @@ def entry_block(ctx: Ctx, t: dict, entry_ms: int) -> str | None:
         return paused
     open_then = [r for r in ctx.store.rows(("open",) + DONE)
                  if r["id"] != t["id"] and r["entry_ms"] <= entry_ms and (r["exit_ms"] is None or r["exit_ms"] > entry_ms)]
+    if any(r["symbol"] == t["symbol"] for r in open_then):
+        return "duplicate_symbol"
     if len(open_then) >= ctx.limits.max_open:
         return "max_open"
     return None
@@ -107,7 +110,7 @@ def finish(ctx: Ctx, t: dict, exit_: Exit) -> dict:
     return ctx.store.update(
         t["id"], ctx.now_ms, state="stopped" if exit_.reason == "stop" else "closed", exit_ms=exit_.ms,
         exit_px=exit_.px, exit_reason=exit_.reason, gross_pct=gross, funding_pct=funding,
-        net_pct=core.net_pct(gross, funding))
+        mfe_pct=exit_.mfe_pct, mae_pct=exit_.mae_pct, net_pct=core.net_pct(gross, funding))
 
 
 class Engine:
@@ -219,9 +222,27 @@ class Engine:
     def skip(self, t: dict, reason: str) -> dict:
         return self.ctx.store.update(t["id"], self.ctx.now_ms, state="skipped", reason=reason)
 
+    def listing_block(self, t: dict) -> str | None:
+        ev = _event(t)
+        reason = core.notice_reason(json.loads(t["raw"] or "{}")) or core.screen(ev)
+        if reason:
+            return reason
+        if self.ctx.store.recent_old_symbol(ev.symbol, ev.recv_ms, self.ctx.limits.relisting_lookback_min * MIN):
+            return "relisting"
+        for other in self.ctx.store.rows(ACTIVE):
+            if other["symbol"] != ev.symbol or other["id"] == ev.id:
+                continue
+            if other["state"] == "open" or self.ctx.store.has_stage(other["id"], "decision"):
+                return "duplicate_symbol"
+            if other["state"] == t["state"] and (other["recv_ms"], other["id"]) < (ev.recv_ms, ev.id):
+                return "duplicate_symbol"
+            if t["state"] == "pending" and other["state"] == "waiting_first_krw_trade":
+                return "duplicate_symbol"
+        return None
+
     def step_pending(self, t: dict) -> dict:
         ev = _event(t)
-        reason = core.screen(ev) or core.perp_skip(self.ctx.market.perp_status(), ev.symbol)
+        reason = self.listing_block(t) or core.perp_skip(self.ctx.market.perp_status(), ev.symbol)
         if reason:
             return self.skip(t, reason)
         return self.ctx.store.update(t["id"], self.ctx.now_ms, state="waiting_first_krw_trade", market=core.krw_market(ev))
@@ -239,6 +260,10 @@ class Engine:
     def step_waiting(self, t: dict) -> dict:
         ctx, now, tid = self.ctx, self.now(), t["id"]
         if tid not in self.armed:
+            if not ctx.store.has_stage(tid, "decision"):
+                reason = self.listing_block(t)
+                if reason:
+                    return self.skip(t, reason)
             self.ex.arm(t)
             self.armed.add(tid)
             self.stamp(tid, "armed")

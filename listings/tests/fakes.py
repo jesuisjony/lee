@@ -22,12 +22,14 @@ def utc(ms: int) -> str:
 class PublicApi:
     """get_json for listings.market.Market, routed by URL path."""
 
-    def __init__(self, perps=None, korean_trades=None, price=None, funding=None, mark_last=(100.0, 100.05)):
+    def __init__(self, perps=None, korean_trades=None, price=None, funding=None, mark_last=(100.0, 100.05),
+                 mark_price=None):
         self.perps = perps if perps is not None else {"XUSDT": "TRADING"}
         self.korean_trades = korean_trades or []  # minute timestamps with volume > 0
         self.price = price or (lambda t: (100.0, 100.0, 100.0, 100.0))  # t -> (o, h, l, c)
         self.funding = funding or []
         self.mark_last = mark_last
+        self.mark_price = mark_price
         self.calls: list[str] = []
 
     def __call__(self, url: str):
@@ -41,10 +43,13 @@ class PublicApi:
             # Korean APIs return trades only; zero-volume minutes are absent.
             return [{"candle_date_time_utc": utc(t), "opening_price": 1, "high_price": 1, "low_price": 1,
                      "trade_price": 1, "candle_acc_trade_volume": 5.0} for t in sorted(self.korean_trades, reverse=True)]
-        if u.path == "/fapi/v1/klines":
+        if u.path in ("/fapi/v1/klines", "/fapi/v1/markPriceKlines"):
+            price = self.price if u.path == "/fapi/v1/klines" else self.mark_price
+            if price is None:
+                return []
             start, end = int(q["startTime"]), int(q["endTime"])
             first = -(-start // MIN) * MIN
-            return [[t, *map(str, self.price(t)), "1"] for t in range(first, end + 1, MIN)][:1500]
+            return [[t, *map(str, price(t)), "1"] for t in range(first, end + 1, MIN)][:1500]
         if u.path == "/fapi/v1/fundingRate":
             start, end = int(q["startTime"]), int(q["endTime"])
             return [{"fundingTime": t, "fundingRate": str(r)} for t, r in self.funding if start <= t <= end]

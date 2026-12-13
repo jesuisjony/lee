@@ -109,11 +109,12 @@ class Market:
             page_start = to
         return sorted(out, key=lambda c: c.t)
 
-    def perp_klines(self, symbol: str, start_ms: int, end_ms: int) -> list[Candle]:
+    def perp_klines(self, symbol: str, start_ms: int, end_ms: int, *, mark: bool = False) -> list[Candle]:
+        endpoint = "markPriceKlines" if mark else "klines"
         out: list[Candle] = []
         s = start_ms
         while s <= end_ms:
-            rows = self.get(f"{FAPI}/fapi/v1/klines?symbol={symbol}&interval=1m&startTime={s}&endTime={end_ms}&limit=1500")
+            rows = self.get(f"{FAPI}/fapi/v1/{endpoint}?symbol={symbol}&interval=1m&startTime={s}&endTime={end_ms}&limit=1500")
             out += [_kline(k) for k in rows]
             if len(rows) < 1500:
                 break

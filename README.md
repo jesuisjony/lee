@@ -21,7 +21,7 @@ A long-running `watch` process takes listing alerts, waits for the first KRW tra
 | Trigger | A `listing_live` event on Upbit or Bithumb with a KRW market, and a Binance `<COIN>USDT` perpetual with status `TRADING` |
 | Entry | Market short at the open of the perp 1m candle two minutes after the anchor minute (the first KRW trade, adjusted by exchange) |
 | Leverage | 1x, isolated margin, one-way mode |
-| Stop | +20% adverse. Paper simulates it on closed 1m candles. Live places an exchange-side `STOP_MARKET` right after the entry |
+| Stop | Live uses a Binance `STOP_MARKET` order with `MARK_PRICE`. Paper checks closed 1m mark-price candles |
 | Time exit | Close of the 1m candle that opens 24 h after entry |
 | Net | `gross - 0.6 + funding` (0.6% round-trip cost convention) |
 | Waiting timeout | No first KRW trade within 6 h of the alert skips the event |
@@ -49,7 +49,10 @@ alert service ──> Cloudflare Worker (worker/) ──> stored in D1, forwarde
 - **Event intake.** `POST http://127.0.0.1:<port>/ingest` (loopback only, optional shared secret header), a drop directory scanned every second, or `ingest` / `backfill` commands. The event id is the key, so repeats change nothing.
 - **State machine.** `pending -> waiting_first_krw_trade -> open -> closed | stopped`, or `skipped(reason)`. Skip reasons include `no_krw_pair`, `no_perp`, `not_trading`, `first_krw_trade_timeout`, `kill_switch`, `paused_loss_streak`, `paused_drawdown`, `max_open`, `entry_window_missed`, `order_too_small`, `per_trade_cap`, `total_cap` and `existing_position`.
 - **Crash safety.** A `decision` stamp is committed before an order is sent. After a crash, the order is looked up by client id and adopted. It is never fired blind a second time.
-- **Paper equals live.** Paper runs the same loop and builds and signs the same requests. Only the transport differs. A test checks that both record the same stages and parameters.
+- **Notice screening.** Token swaps and rebrands produce `token_swap`. An `_OLD` ticker and a subsequent listing of its base symbol within the receipt-time lookback produce `relisting`. BTC-only and USDT-only listings produce `no_krw_pair`. Bithumb still accepts an omitted pair list unless the notice rules out KRW. Investment caution, delisting, and futures-only notices produce `non_listing_event`.
+- **Symbol ownership.** A pending, waiting, or open trade reserves its base symbol across Upbit and Bithumb. Later triggers get `duplicate_symbol`. A terminal trade releases the symbol.
+- **Paper stops.** Paper checks each closed minute’s Binance mark-price high against the stop. If mark data is unavailable for a minute, paper uses that minute’s trade high. The simulated fill uses the higher of the stop price and the trade candle close. Live stops can trigger within the minute.
+- **Paper report.** `python3 -m listings report` shows funding and two nonnegative percentages relative to entry. MFE measures the largest drop to a trade low. MAE measures the largest rise to a trade high. Both include the exit candle, so they can include movement after an intraminute trigger. SQLite adds missing columns on open and preserves existing trades. Missing values appear as dashes.
 - **Latency.** Every event records stage timestamps. `python3 -m listings latency` reports them and `python3 -m listings bench` measures the decision path against a loopback mock.
 
 ## Setup
@@ -79,19 +82,20 @@ Keep `watch` alive with any process supervisor (a systemd user unit with `Restar
 | `LISTINGS_DROP_DIR` | unset (off) | Directory scanned every second for `*.json` events |
 | `LISTINGS_WORKER_URL` | none | Worker base URL for `backfill` |
 | `LISTINGS_WORKER_TOKEN_FILE` | none | Path to the Worker read token. Sent as a Bearer header, never printed or stored |
+| `LISTINGS_RELISTING_LOOKBACK_MIN` | Strategy holding window | Minutes to look back for the matching `_OLD` ticker |
 | `LISTINGS_KILL` | unset | `1` stops new entries. Open positions keep being managed |
 | `LISTINGS_USER_AGENT` | `listings-bot` | User-Agent on every request |
 | `BINANCE_FUTURES_API_KEY`, `BINANCE_FUTURES_API_SECRET` | none | Live executor only |
 | `BINANCE_FUTURES_BASE_URL` | Binance futures testnet | Live executor base URL |
 | `LISTINGS_LIVE` | unset | Must be exactly `true` for any base URL other than testnet |
 | `LISTINGS_MAX_ENTRY_LAG_MIN` | `10` | Live only: skip entries this many minutes after the entry minute |
-| `LISTINGS_HARD_MAX_USD_PER_TRADE` | `1` (placeholder) | Ceiling for the per-trade notional, and the paper trade size |
-| `LISTINGS_HARD_MAX_USD_TOTAL` | `2` (placeholder) | Ceiling for the open notional across the whole futures account |
+| `LISTINGS_HARD_MAX_USD_PER_TRADE` | placeholder | Ceiling for the per-trade notional, and the paper trade size |
+| `LISTINGS_HARD_MAX_USD_TOTAL` | placeholder | Ceiling for the open notional across the whole futures account |
 | `LISTINGS_MAX_USD_PER_TRADE` | the hard ceiling | Live per-trade notional. Can be lowered, never above the ceiling |
 | `LISTINGS_MAX_USD_TOTAL` | the hard ceiling | Live total open notional. Can be lowered, never above the ceiling |
-| `LISTINGS_MAX_OPEN` | `1` (placeholder) | Maximum positions open at an entry minute |
-| `LISTINGS_PAUSE_LOSS_STREAK` | `3` (placeholder) | Consecutive losing trades that pause new entries |
-| `LISTINGS_PAUSE_DRAWDOWN_PTS` | `10` (placeholder) | Cumulative net points lost that pause new entries |
+| `LISTINGS_MAX_OPEN` | placeholder | Maximum positions open at an entry minute |
+| `LISTINGS_PAUSE_LOSS_STREAK` | placeholder | Consecutive losing trades that pause new entries |
+| `LISTINGS_PAUSE_DRAWDOWN_PTS` | placeholder | Cumulative net points lost that pause new entries |
 | `LISTINGS_GATE_MIN_N` | unset | Go-live gate: minimum finished trades |
 | `LISTINGS_GATE_MEDIAN_NET_PCT` | unset | Go-live gate: minimum median net return, in percent |
 | `LISTINGS_GATE_WIN_RATE_PCT` | unset | Go-live gate: minimum share of winning trades, in percent |

@@ -10,6 +10,7 @@ Every rule here mirrors the study playbook (see research/) so that replay reprod
 from __future__ import annotations
 
 import json
+import re
 import statistics
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -45,11 +46,13 @@ class Limits:
     gate_median_net_pct: float | None = None
     gate_win_rate_pct: float | None = None
     gate_max_best_share_pct: float | None = None
+    relisting_lookback_min: int = HOLD_MIN
 
     @classmethod
     def from_env(cls, env) -> "Limits":
         d = cls()
         return cls(
+            relisting_lookback_min=_num(env, "LISTINGS_RELISTING_LOOKBACK_MIN", int, d.relisting_lookback_min),
             max_open=_num(env, "LISTINGS_MAX_OPEN", int, d.max_open),
             pause_loss_streak=_num(env, "LISTINGS_PAUSE_LOSS_STREAK", int, d.pause_loss_streak),
             pause_drawdown_pts=_num(env, "LISTINGS_PAUSE_DRAWDOWN_PTS", float, d.pause_drawdown_pts),
@@ -92,19 +95,62 @@ class Exit:
     ms: int
     px: float
     reason: str  # time | stop | flatten
+    mfe_pct: float | None = None
+    mae_pct: float | None = None
+
+    @classmethod
+    def paper(cls, ms: int, px: float, reason: str, entry_px: float, candles: list[Candle]) -> "Exit":
+        if not candles:
+            return cls(ms, px, reason)
+        low = high = entry_px
+        for candle in candles:
+            if candle.t <= ms:
+                low = min(low, candle.l)
+                high = max(high, candle.h)
+        return cls(ms, px, reason, short_gross_pct(entry_px, low), -short_gross_pct(entry_px, high))
 
 
-def parse_event(obj: dict) -> Event:
-    """Accept a Worker /read record ({id, recv_ms, body: json}) or a flat CoinSentry row."""
-    if not isinstance(obj, dict) or obj.get("id") in (None, ""):
-        raise ValueError("event needs an id")
+def _body(obj: dict) -> dict | None:
     body = obj.get("body")
     if isinstance(body, str):
         try:
             body = json.loads(body or "{}")
         except ValueError:
             body = {}
-    if isinstance(body, dict):
+    return body if isinstance(body, dict) else None
+
+
+def notice_reason(raw: dict) -> str | None:
+    body = _body(raw) or {}
+    fields = ("event", "title", "notice", "noticeTitle", "notice_title", "announcement", "description",
+              "message", "type", "marketType", "market_type", "category")
+    for source in (raw, body, body.get("listing") or {}):
+        if any(source.get(k) is True for k in ("tokenSwap", "token_swap", "isTokenSwap", "rebranding", "isRebranding")):
+            return "token_swap"
+        for field in fields:
+            value = source.get(field)
+            if isinstance(value, dict):
+                value = value.get("title")
+            if not isinstance(value, str):
+                continue
+            text = re.sub(r"[_-]+", " ", value.lower())
+            if re.search(r"\b(?:token|ticker|coin)\s*swap\b|\brebrand(?:ing|ed)?\b|토큰\s*스왑|리브랜딩", text):
+                return "token_swap"
+            if re.search(r"\binvestment\s+caution\b|\bdelist(?:ing|ed)?\b|투자\s*유의|거래\s*지원\s*종료", text):
+                return "non_listing_event"
+            if re.search(r"\b(?:futures|perpetual)\b|선물", text) and not re.search(r"\bspot\b|현물", text):
+                return "non_listing_event"
+            if re.search(r"\b(?:btc|usdt)\s*(?:only|market|마켓)", text) and not re.search(r"\bkrw\b|원화", text):
+                return "no_krw_pair"
+    return None
+
+
+def parse_event(obj: dict) -> Event:
+    """Accept a Worker /read record ({id, recv_ms, body: json}) or a flat CoinSentry row."""
+    if not isinstance(obj, dict) or obj.get("id") in (None, ""):
+        raise ValueError("event needs an id")
+    body = _body(obj)
+    if body is not None:
         listing = body.get("listing") or {}
         flat = {
             "event": body.get("event"),
@@ -134,9 +180,9 @@ def parse_event(obj: dict) -> Event:
 
 
 def krw_market(ev: Event) -> str | None:
-    if ev.exchange == "Bithumb":
+    if ev.exchange == "Bithumb" and not ev.pairs:
         return f"KRW-{ev.symbol}"
-    if ev.exchange == "Upbit" and f"KRW-{ev.symbol}" in ev.pairs:
+    if ev.exchange in KOREAN and f"KRW-{ev.symbol}" in ev.pairs:
         return f"KRW-{ev.symbol}"
     return None
 
@@ -147,6 +193,8 @@ def screen(ev: Event) -> str | None:
         return "non_listing_event"
     if ev.exchange not in KOREAN:
         return "not_korean_exchange"
+    if ev.symbol.endswith("_OLD"):
+        return "relisting"
     if krw_market(ev) is None:
         return "no_krw_pair"
     return None
@@ -181,17 +229,17 @@ def entry_minute(anchor: int) -> int:
 
 
 def simulate_exit(candles: list[Candle], entry_ms: int, entry_px: float, now_ms: int,
-                  stop_pct: float = STOP_PCT, hold_min: int = HOLD_MIN) -> Exit | None:
-    """Short exit on closed 1m perp candles. Stop when a high reaches entry*(1+stop), filled at
-    max(level, that candle's close). Otherwise exit at the close of the candle opening at +hold."""
+                  stop_pct: float = STOP_PCT, hold_min: int = HOLD_MIN,
+                  mark_highs: dict[int, float] | None = None) -> Exit | None:
     tend = entry_ms + hold_min * MIN
     closed = sorted((c for c in candles if entry_ms <= c.t <= tend and c.t + MIN <= now_ms), key=lambda c: c.t)
     level = entry_px * (1 + stop_pct / 100)
+    highs = mark_highs or {}
     for c in closed:
-        if c.h >= level:
-            return Exit(c.t, max(level, c.c), "stop")
+        if highs.get(c.t, c.h) >= level:
+            return Exit.paper(c.t, max(level, c.c), "stop", entry_px, closed)
     if closed and (closed[-1].t == tend or now_ms >= tend + MIN + MISSING_EXIT_CANDLE_GRACE_MS):
-        return Exit(closed[-1].t, closed[-1].c, "time")
+        return Exit.paper(closed[-1].t, closed[-1].c, "time", entry_px, closed)
     return None
 
 

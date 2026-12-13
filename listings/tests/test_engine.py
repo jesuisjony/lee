@@ -80,6 +80,8 @@ class Lifecycle(unittest.TestCase):
         r = h.row()
         self.assertEqual((r["state"], r["exit_reason"], r["exit_px"]), ("closed", "time", 90.0))
         self.assertAlmostEqual(r["gross_pct"], 10.0)
+        self.assertAlmostEqual(r["mfe_pct"], 11)
+        self.assertAlmostEqual(r["mae_pct"], 1)
         self.assertAlmostEqual(r["funding_pct"], 0.03)
         self.assertAlmostEqual(r["net_pct"], 9.43)
 
@@ -124,6 +126,44 @@ class Skips(unittest.TestCase):
         self.assertEqual(self.reason(upbit_event(pairs="USDT-X|BTC-X")), ("skipped", "no_krw_pair"))
         self.assertEqual(self.reason(upbit_event(symbol="NOPE")), ("skipped", "no_perp"))
         self.assertEqual(self.reason(upbit_event(), PublicApi(perps={"XUSDT": "SETTLING"})), ("skipped", "not_trading"))
+
+    def test_recent_old_event_uses_receipt_window_and_exact_base(self):
+        limits = core.Limits.from_env({"LISTINGS_RELISTING_LOOKBACK_MIN": str(core.HOLD_MIN)})
+        for symbol, age, expected in (("X_OLD", DAY, "relisting"), ("X_OLD", DAY + MIN, None),
+                                      ("X_OLD", -MIN, None), ("XX_OLD", MIN, None)):
+            with self.subTest(symbol=symbol, age=age):
+                h = Harness(self, PublicApi())
+                engine.ingest(h.store, upbit_event("old", symbol, T0 - age, exchange="Bithumb"), T0)
+                engine.ingest(h.store, upbit_event(recv=T0, exchange="Bithumb"), T0)
+                h.tick(T0, limits=limits)
+                self.assertEqual(h.row()["reason"], expected)
+
+    def test_duplicate_symbol_across_exchanges(self):
+        for state in ("pending", "waiting_first_krw_trade", "open"):
+            with self.subTest(state=state):
+                h = Harness(self, PublicApi())
+                engine.ingest(h.store, upbit_event(recv=T0), T0)
+                if state == "open":
+                    h.api.korean_trades = [T0]
+                if state != "pending":
+                    h.tick(T0 + HOUR)
+                self.assertEqual(h.row()["state"], state)
+                engine.ingest(h.store, upbit_event("2", "x", T0 + HOUR, pairs="KRW-X", exchange="Bithumb"), T0)
+                ctx = engine.Ctx(h.store, h.market, {}, "paper", T0 + HOUR)
+                engine.Engine(ctx).advance(h.row("2"))
+                self.assertEqual((h.row("2")["state"], h.row("2")["reason"]), ("skipped", "duplicate_symbol"))
+                self.assertEqual(h.row()["state"], state)
+
+    def test_closed_trade_releases_symbol(self):
+        h = Harness(self, PublicApi(korean_trades=[T0]))
+        engine.ingest(h.store, upbit_event(recv=T0), T0)
+        later = T0 + DAY + HOUR
+        h.tick(later)
+        self.assertEqual(h.row()["state"], "closed")
+        engine.ingest(h.store, upbit_event("2", recv=later, exchange="Bithumb"), later)
+        h.api.korean_trades = [later]
+        h.tick(later + HOUR)
+        self.assertEqual(h.row("2")["state"], "open")
 
     def test_no_first_trade_within_6h_times_out(self):
         self.assertEqual(self.reason(upbit_event(), PublicApi(), now=T0 + 5 * HOUR), ("waiting_first_krw_trade", None))

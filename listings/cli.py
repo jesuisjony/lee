@@ -93,11 +93,13 @@ def _utc(ms):
 
 
 def format_report(rep: dict) -> str:
-    lines = ["id     exchange sym     exec    entry(UTC)        entry_px     exit_px      exit   gross   fund    net    slip_proxy"]
+    lines = ["id     exchange sym     exec    entry(UTC)        entry_px     exit_px      exit     gross"
+             "    MFE%    MAE%  funding%    net  slip_proxy"]
     for t in rep["trades"]:
         lines.append(f"{t['id']:<6} {t['exchange']:<8} {t['symbol']:<7} {t['executor']:<7} {_utc(t['entry_ms']):<17} "
                      f"{t['entry_px']:<12.6g} {t['exit_px']:<12.6g} {t['exit_reason']:<6} {_fmt(t['gross_pct']):>7} "
-                     f"{_fmt(t['funding_pct'], 3):>6} {_fmt(t['net_pct']):>6} {_fmt(t['slippage_proxy_pct'], 3):>8}")
+                     f"{_fmt(t['mfe_pct']):>7} {_fmt(t['mae_pct']):>7} {_fmt(t['funding_pct'], 3):>9} "
+                     f"{_fmt(t['net_pct']):>6} {_fmt(t['slippage_proxy_pct'], 3):>11}")
     for t in rep["open"]:
         lines.append(f"{t['id']:<6} {t['exchange']:<8} {t['symbol']:<7} {t['executor']:<7} {_utc(t['entry_ms']):<17} "
                      f"{t['entry_px']:<12.6g} OPEN")

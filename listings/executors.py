@@ -188,13 +188,25 @@ class PaperExecutor:
         return Fill(entry_ms, ref, self.usd / ref)
 
     def poll_exit(self, trade: dict, now_ms: int) -> Exit | None:
-        end = min(now_ms, trade["entry_ms"] + HOLD_MIN * MIN)
-        candles = self.market.perp_klines(perp_symbol(trade), trade["entry_ms"], end)
-        return simulate_exit(candles, trade["entry_ms"], trade["entry_px"], now_ms)
+        symbol, start = perp_symbol(trade), trade["entry_ms"]
+        end = min(now_ms - MIN, start + HOLD_MIN * MIN)
+        if end < start:
+            return None
+        candles = self.market.perp_klines(symbol, start, end)
+        try:
+            marks = self.market.perp_klines(symbol, start, end, mark=True)
+        except Upstream:
+            marks = []
+        return simulate_exit(candles, start, trade["entry_px"], now_ms, mark_highs={c.t: c.h for c in marks})
 
     def close(self, trade: dict, now_ms: int, reason: str) -> Exit:
-        _, last = self.market.mark_and_last(perp_symbol(trade))
-        return Exit(now_ms, last, reason)
+        symbol = perp_symbol(trade)
+        _, last = self.market.mark_and_last(symbol)
+        try:
+            candles = self.market.perp_klines(symbol, trade["entry_ms"], now_ms)
+        except Upstream:
+            return Exit(now_ms, last, reason)
+        return Exit.paper(now_ms, last, reason, trade["entry_px"], candles)
 
 
 # ---- live ------------------------------------------------------------------------------------

@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS trades (
   mark_px REAL, last_px REAL, slippage_proxy_pct REAL, entry_lag_s REAL,
   exit_ms INTEGER, exit_px REAL, exit_reason TEXT,
   gross_pct REAL, funding_pct REAL, net_pct REAL,
-  updated_ms INTEGER
+  updated_ms INTEGER, mfe_pct REAL, mae_pct REAL
 );
 CREATE TABLE IF NOT EXISTS latency (
   trade_id TEXT NOT NULL, stage TEXT NOT NULL, wall_ms REAL NOT NULL, mono_ns INTEGER NOT NULL, run TEXT NOT NULL,
@@ -57,7 +57,12 @@ class Store:
         # SQLite also checkpoints when the last connection closes.
         self.db.execute("PRAGMA wal_autocheckpoint=0")
         self.db.executescript(SCHEMA)
-        self.db.commit()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(trades)")}
+            for column in ("mfe_pct", "mae_pct", "funding_pct"):
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE trades ADD COLUMN {column} REAL")
 
     @classmethod
     def open(cls, directory: Path) -> "Store":
@@ -75,6 +80,11 @@ class Store:
     def rows(self, states: tuple[str, ...] = STATES) -> list[dict]:
         q = f"SELECT * FROM trades WHERE state IN ({','.join('?' * len(states))}) ORDER BY recv_ms, id"
         return [dict(r) for r in self.db.execute(q, states)]
+
+    def recent_old_symbol(self, symbol: str, recv_ms: int, lookback_ms: int) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM trades WHERE symbol = ? AND recv_ms BETWEEN ? AND ? LIMIT 1",
+            (f"{symbol}_OLD", recv_ms - lookback_ms, recv_ms)).fetchone() is not None
 
     def get(self, trade_id: str) -> dict:
         return dict(self.db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone())

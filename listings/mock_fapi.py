@@ -5,11 +5,15 @@ No real exchange is ever contacted."""
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.parse
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import net
+from .executors import BinanceError
 
 SYM = "BTWUSDT"
 FILL_MS = 1_800_000_002_000
@@ -49,7 +53,16 @@ class FakeAccount:
             return 200, {"serverTime": int(time.time() * 1000)}
         if key == "GET /fapi/v1/order":
             o = self.orders.get(p["origClientOrderId"])
-            return (200, o) if o else UNKNOWN_ORDER
+            if not o:
+                return UNKNOWN_ORDER
+            return 200, {"clientOrderId": p["origClientOrderId"], "symbol": self.symbol, "side": "SELL",
+                         "type": "MARKET", "reduceOnly": False, "orderId": 1, **o}
+        if key == "GET /fapi/v1/openOrders":
+            return 200, [o for o in self.orders.values() if o["status"] in ("NEW", "PARTIALLY_FILLED")]
+        if key == "DELETE /fapi/v1/order":
+            order = self.orders[p["origClientOrderId"]]
+            order["status"] = "CANCELED"
+            return 200, order
         if key == "GET /fapi/v1/positionSide/dual":
             return 200, {"dualSidePosition": self.dual}
         if key == "GET /fapi/v3/positionRisk":
@@ -63,8 +76,11 @@ class FakeAccount:
         if key == "GET /fapi/v1/exchangeInfo":
             return 200, EXCHANGE_INFO
         if key == "POST /fapi/v1/order":
-            qty = p["quantity"]
-            filled = {"clientOrderId": p["newClientOrderId"], "status": "FILLED", "avgPrice": "0.12345",
+            partial = self.ack_status == "PARTIALLY_FILLED" and p["side"] == "SELL"
+            qty = str(Decimal(p["quantity"]) // 2) if partial else p["quantity"]
+            filled = {"clientOrderId": p["newClientOrderId"], "status": "PARTIALLY_FILLED" if partial else "FILLED",
+                      "symbol": p["symbol"], "side": p["side"], "type": p["type"], "origQty": p["quantity"],
+                      "orderId": len(self.orders) + 1, "reduceOnly": p.get("reduceOnly") == "true", "avgPrice": "0.12345",
                       "executedQty": qty, "updateTime": FILL_MS}
             self.orders[p["newClientOrderId"]] = filled
             amt = Decimal(qty) * (-1 if p["side"] == "SELL" else 1)
@@ -72,15 +88,17 @@ class FakeAccount:
             if self.lose_order_response:
                 self.lose_order_response = False
                 return 503, {"code": -1001, "msg": "Internal error; unable to process your request."}
-            if self.ack_status != "FILLED":
+            if self.ack_status == "NEW":
                 return 200, {**filled, "status": self.ack_status, "avgPrice": "0", "executedQty": "0"}
             return 200, filled
         if key == "GET /fapi/v1/openAlgoOrders":
             return 200, list(self.algo)
         if key == "POST /fapi/v1/algoOrder":
             self.algo.append({"clientAlgoId": p["clientAlgoId"], "algoStatus": "NEW", "triggerPrice": p["triggerPrice"],
-                              "quantity": p["quantity"]})
-            return 200, {"algoId": len(self.algo), "clientAlgoId": p["clientAlgoId"]}
+                              "algoId": len(self.algo) + 1, "symbol": p["symbol"], "side": p["side"],
+                              "orderType": p["type"], "workingType": p["workingType"],
+                              "reduceOnly": p["reduceOnly"] == "true", "quantity": p["quantity"]})
+            return 200, self.algo[-1]
         if key == "DELETE /fapi/v1/algoOrder":
             self.algo = [a for a in self.algo if a["clientAlgoId"] != p["clientAlgoId"]]
             return 200, {"clientAlgoId": p["clientAlgoId"], "code": "200"}
@@ -153,9 +171,80 @@ class MockFapi:
 
 
 def env_for(url: str) -> dict:
-    """Executor env for a MockFapi: placeholder keys, and the live gate opened for the loopback URL only."""
-    if not url.startswith("http://127.0.0.1:"):
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", url):
         raise ValueError("mock env is for a loopback MockFapi only")
-    return {"BINANCE_FUTURES_API_KEY": "mock-key", "BINANCE_FUTURES_API_SECRET": "mock-secret",
-            "BINANCE_FUTURES_BASE_URL": url, "LISTINGS_LIVE": "true",
-            "LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+    return {"LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+
+
+class MockWhale:
+    def __init__(self, transport=net.transport, url="http://127.0.0.1:0"):
+        env_for(url)
+        self.transport = transport
+        self.url = url
+        self.calls = []
+
+    def _request(self, method, path, params):
+        query = urllib.parse.urlencode({k: str(v).lower() if isinstance(v, bool) else v for k, v in params.items()})
+        status, headers, body = self.transport(method, f"{self.url}/fapi/{path}?{query}", {})
+        data = json.loads(body)
+        if status >= 400:
+            retry = headers.get("Retry-After")
+            raise BinanceError(path, status, data.get("code"), "mock error", float(retry) if retry else None)
+        return data
+
+    def call(self, action, **params):
+        self.calls.append(dict(action=action, **params))
+        result = dict(kind="binance_perp", action=action, status="ok")
+        if action == "position_mode":
+            mode = self._request("GET", "v1/positionSide/dual", params)
+            return dict(result, oneWay=not mode.get("dualSidePosition", False), **mode)
+        if action == "exchange_info":
+            info = self._request("GET", "v1/exchangeInfo", params)
+            symbol = next(s for s in info["symbols"] if s["symbol"] == params["symbol"])
+            filters = {f["filterType"]: f for f in symbol["filters"]}
+            regular = filters["LOT_SIZE"]
+            lot = filters["MARKET_LOT_SIZE"]
+            return dict(result, filters=dict(symbol=symbol["symbol"], status="TRADING", contractType="PERPETUAL",
+                                             stepSize=regular["stepSize"], minQty=regular["minQty"], maxQty=regular["maxQty"],
+                                             tickSize=filters["PRICE_FILTER"]["tickSize"], marketStepSize=lot["stepSize"],
+                                             marketMinQty=lot["minQty"], marketMaxQty=lot["maxQty"],
+                                             minNotional=float(filters["MIN_NOTIONAL"]["notional"])))
+        if action == "mark_price":
+            mark = self._request("GET", "v1/premiumIndex", params)
+            return dict(result, mark=dict(symbol=params["symbol"], markPrice=float(mark["markPrice"])))
+        if action == "set_margin_leverage":
+            leverage = self._request("POST", "v1/leverage", params)
+            margin = dict(symbol=params["symbol"], marginType="ISOLATED")
+            try:
+                self._request("POST", "v1/marginType", margin)
+            except BinanceError as exc:
+                if exc.code != -4046:
+                    raise
+            return dict(result, status="sent", broadcast=True, margin=margin, leverage=leverage)
+        method, path, field = {
+            "position_risk": ("GET", "v3/positionRisk", "positions"),
+            "open_orders": ("GET", "v1/openOrders", "orders"),
+            "open_algo_orders": ("GET", "v1/openAlgoOrders", "orders"),
+            "get_order": ("GET", "v1/order", "order"),
+            "order": ("POST", "v1/order", "order"),
+            "algo_order": ("POST", "v1/algoOrder", "algoOrder"),
+            "cancel": ("DELETE", "v1/order", "cancel"),
+            "cancel_algo": ("DELETE", "v1/algoOrder", "cancel"),
+            "user_trades": ("GET", "v1/userTrades", "trades"),
+        }[action]
+        if action == "algo_order":
+            params.update(algoType="CONDITIONAL", workingType="MARK_PRICE")
+        try:
+            data = self._request(method, path, params)
+        except BinanceError as exc:
+            if action == "get_order" and exc.code == -2013:
+                return dict(result, order=None)
+            if action not in ("order", "algo_order"):
+                raise
+            key = "newClientOrderId" if action == "order" else "clientAlgoId"
+            return dict(result, status="unknown" if exc.retryable else "rejected", broadcast=exc.retryable,
+                        **{key: params[key]})
+        if method != "GET":
+            result.update(status="sent", broadcast=True)
+        result[field] = data
+        return result

@@ -1,28 +1,29 @@
-"""BinanceFuturesExecutor against a mocked transport. No network, no keys."""
+"""BinanceFuturesExecutor against the mock Whale venue."""
 
+import json
 import random
 import unittest
 from decimal import Decimal
+from unittest.mock import patch
 
 from listings import executors as ex
 from listings.core import HOLD_MIN, MIN
 from listings.executors import (BinanceError, BinanceFuturesExecutor, LiveRefused, SkipEntry, StopFailed, client_id,
-                                live_config, sign)
+                                live_config)
 from listings.latency import Recorder
-from listings.mock_fapi import EXCHANGE_INFO, SYM
+from listings.mock_fapi import SYM, MockWhale
 from listings.mock_fapi import FakeAccount as Exchange
 
 from .fakes import T0, Transport
 
-ENV = {"BINANCE_FUTURES_API_KEY": "test-key", "BINANCE_FUTURES_API_SECRET": "test-secret",
-       "LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+ENV = {"LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
 TRADE = {"id": "174", "symbol": "BTW", "entry_ms": T0, "entry_px": 0.12345, "qty": 162.0}
 
 
 def executor(exchange, env=ENV, **kw):
     t = Transport(exchange)
     sleeps = []
-    e = BinanceFuturesExecutor(env, transport=t, sleep=sleeps.append, clock_ms=lambda: 1591702613943,
+    e = BinanceFuturesExecutor(env, venue=MockWhale(transport=t), sleep=sleeps.append, clock_ms=lambda: 1591702613943,
                                rng=random.Random(7), **kw)
     return e, t, sleeps
 
@@ -34,27 +35,43 @@ def open_short(e, trade=TRADE):
     return e.fire(trade, e.prepare(trade), T0, rec), rec
 
 
-class Signing(unittest.TestCase):
-    def test_binance_documented_example(self):
-        # Public example from Binance's USDS-M futures docs ("SIGNED Endpoint Examples for POST /fapi/v1/order",
-        # https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info). Not a real key.
-        secret = "2b5eb11e18796d12d88f13dc27dbbd02c2cc51ff7059765ed9821957d82bb4d9"
-        query = "symbol=BTCUSDT&side=BUY&type=LIMIT&quantity=1&price=9000&timeInForce=GTC&recvWindow=5000&timestamp=1591702613943"
-        self.assertEqual(sign(secret, query), "3c661234138461fcc7a7d8746c6558c9842d4e10870d2ecbedf7777cad694af9")
+class VenueContract(unittest.TestCase):
+    @patch("listings.whale_mcp.subprocess.run")
+    def test_local_mcp_uses_live_mode_with_an_isolated_environment(self, run):
+        e = BinanceFuturesExecutor({**ENV, "LISTINGS_LIVE": "true", "LISTINGS_WHALE_LIVE_COMMAND": "mock-whale"})
+        payload = MockWhale(transport=Transport(Exchange())).call("position_mode")
+        result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        init = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}}
+        reply = {"jsonrpc": "2.0", "id": 2, "result": result}
+        run.return_value.stdout = json.dumps(init) + "\n" + json.dumps(reply)
+        e.require_one_way()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["mock-whale"])
+        self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "PATH", "BINANCE_FUTURES_API_URL"})
+        self.assertEqual(run.call_args.kwargs["env"]["BINANCE_FUTURES_API_URL"], ex.TESTNET_URL)
+        request = json.loads(run.call_args.kwargs["input"].splitlines()[-1])
+        self.assertEqual(request["params"], {"name": "binance_perp", "arguments": {
+            "action": "position_mode", "mode": "live"}})
 
-    def test_every_signed_request_carries_key_header_timestamp_and_valid_signature(self):
+    def test_entry_and_protection_match_whale_inputs(self):
+        e, _, _ = executor(Exchange())
+        open_short(e)
+        entry, stop = e.venue.calls[-2:]
+        self.assertEqual(entry, dict(action="order", symbol=SYM, side="SELL", type="MARKET", quantity="162",
+                                     newClientOrderId=client_id("174", "o"), reduceOnly=False, leverage=1))
+        self.assertEqual(stop, dict(action="algo_order", symbol=SYM, side="BUY", type="STOP_MARKET", quantity="162",
+                                    clientAlgoId=client_id("174", "s"), reduceOnly=True, triggerPrice="0.1481"))
+
+    def test_no_exchange_authentication_in_any_request(self):
         e, t, _ = executor(Exchange())
         open_short(e)
-        signed = [r for r in t.requests if "signature" in r["params"]]
-        self.assertTrue(signed)
-        for r in signed:
-            body, sig = r["query"].rsplit("&signature=", 1)
-            self.assertEqual(sig, sign("test-secret", body))
-            self.assertEqual((r["params"]["recvWindow"], r["params"]["timestamp"]), ("5000", "1591702613943"))
-            self.assertEqual(r["headers"]["X-MBX-APIKEY"], "test-key")
-            self.assertTrue(r["headers"]["User-Agent"])
-        public = [r for r in t.requests if r["path"] in ("/fapi/v1/exchangeInfo", "/fapi/v1/premiumIndex")]
-        self.assertTrue(all("signature" not in r["params"] for r in public))
+        e.close(TRADE, T0, "manual")
+        self.assertTrue(t.requests)
+        for request in t.requests:
+            self.assertNotIn("X-MBX-APIKEY", request["headers"])
+            self.assertTrue({"timestamp", "signature", "recvWindow"}.isdisjoint(request["params"]))
+        for call in e.venue.calls:
+            self.assertTrue({"apiKey", "apiSecret", "signature", "timestamp", "recvWindow"}.isdisjoint(call))
 
 
 class Gate(unittest.TestCase):
@@ -69,10 +86,14 @@ class Gate(unittest.TestCase):
             BinanceFuturesExecutor({**main, "LISTINGS_LIVE": "1"})
         self.assertEqual(live_config({**main, "LISTINGS_LIVE": "true"}).base_url, "https://fapi.binance.com")
 
-    def test_keys_required_and_never_in_repr(self):
+    def test_live_requires_explicit_opt_in_and_a_separate_command(self):
         with self.assertRaises(LiveRefused):
-            live_config({"BINANCE_FUTURES_API_KEY": "k"})
-        self.assertNotIn("test-secret", repr(live_config(ENV)))
+            BinanceFuturesExecutor({**ENV, "LISTINGS_WHALE_LIVE_COMMAND": "unused"})
+        with self.assertRaises(LiveRefused):
+            BinanceFuturesExecutor({**ENV, "LISTINGS_LIVE": "true"})
+        cfg = live_config(ENV)
+        self.assertFalse(hasattr(cfg, "api_key"))
+        self.assertFalse(hasattr(cfg, "api_secret"))
 
     def test_caps_default_to_the_env_ceilings_and_cannot_be_raised(self):
         cfg = live_config(ENV)
@@ -110,14 +131,14 @@ class OpenShort(unittest.TestCase):
         _, rec = open_short(e)
         self.assertEqual([s[0] for s in rec.stamps], ["order_sent", "ack", "fill", "stop_sent", "stop_ack"])
 
-    def test_unfilled_ack_puts_the_stop_on_the_prepared_mark(self):
+    def test_unfilled_ack_requires_a_confirmed_fill_before_protection(self):
         e, t, _ = executor(Exchange(ack_status="NEW"))
         fill, rec = open_short(e)
         stop = next(r["params"] for r in t.requests if r["path"] == "/fapi/v1/algoOrder")
-        self.assertEqual(stop["triggerPrice"], "0.148")  # 0.1234 * 1.2 = 0.14808, floored to the tick
-        self.assertEqual(t.paths()[-2:], ["POST /fapi/v1/algoOrder", "GET /fapi/v1/order"])
+        self.assertEqual(stop["triggerPrice"], "0.1481")
+        self.assertEqual(t.paths()[-2:], ["GET /fapi/v1/order", "POST /fapi/v1/algoOrder"])
         self.assertEqual(fill.px, 0.12345)
-        self.assertEqual([s[0] for s in rec.stamps], ["order_sent", "ack", "stop_sent", "stop_ack", "fill"])
+        self.assertEqual([s[0] for s in rec.stamps], ["order_sent", "ack", "fill", "stop_sent", "stop_ack"])
 
     def test_stop_failure_closes_the_position_reduce_only(self):
         x = Exchange()
@@ -136,6 +157,62 @@ class OpenShort(unittest.TestCase):
         self.assertEqual(x._amt(), "0")
         self.assertEqual((cm.exception.fill.px, cm.exception.exit.reason), (0.12345, "stop_failed"))
 
+    def test_unknown_stop_is_confirmed_by_client_id_before_flattening(self):
+        x = Exchange()
+
+        def lost_stop_ack(request):
+            reply = x(request)
+            if request["method"] == "POST" and request["path"] == "/fapi/v1/algoOrder":
+                return 503, {}
+            return reply
+
+        e, t, _ = executor(lost_stop_ack)
+        fill, _ = open_short(e)
+        self.assertEqual(fill.qty, 162.0)
+        self.assertIn("GET /fapi/v1/openAlgoOrders", t.paths())
+        self.assertEqual(t.paths().count("POST /fapi/v1/algoOrder"), 1)
+        self.assertEqual(t.paths().count("POST /fapi/v1/order"), 1)
+        self.assertEqual(x.algo[0]["clientAlgoId"], client_id("174", "s"))
+
+    def test_rejected_stop_after_partial_fill_flattens_only_executed_quantity(self):
+        x = Exchange(ack_status="PARTIALLY_FILLED")
+        x.fail_next["POST /fapi/v1/algoOrder"] = [(400, {"code": -2021})]
+        e, t, _ = executor(x)
+        with self.assertRaises(StopFailed) as failed:
+            open_short(e)
+        self.assertEqual(failed.exception.fill.qty, 81.0)
+        orders = [r["params"] for r in t.requests if r["method"] == "POST" and r["path"] == "/fapi/v1/order"]
+        self.assertEqual(len(orders), 2)
+        self.assertEqual((orders[1]["side"], orders[1]["reduceOnly"], orders[1]["quantity"]), ("BUY", "true", "81"))
+        self.assertEqual(x._amt(), "0")
+
+    def test_malformed_stop_ack_flattens_the_position(self):
+        x = Exchange()
+
+        def malformed(request):
+            response = x(request)
+            if request["method"] == "POST" and request["path"] == "/fapi/v1/algoOrder":
+                return 200, dict(response[1], quantity="invalid")
+            return response
+
+        e, _, _ = executor(malformed)
+        with self.assertRaises(StopFailed):
+            open_short(e)
+        self.assertEqual(x._amt(), "0")
+        self.assertEqual(x.algo, [])
+
+    def test_recovery_flattens_when_replacement_stop_is_rejected(self):
+        x = Exchange()
+        fill, _ = open_short(executor(x)[0])
+        x.algo.clear()
+        x.fail_next["POST /fapi/v1/algoOrder"] = [(400, {"code": -2021})]
+        restarted, _, _ = executor(x)
+        with self.assertRaises(StopFailed) as failed:
+            restarted.recover(TRADE, T0)
+        self.assertEqual(failed.exception.fill, fill)
+        self.assertEqual(x._amt(), "0")
+        self.assertTrue(x.orders[client_id("174", "c")]["reduceOnly"])
+
     def test_client_ids_are_deterministic_and_valid(self):
         self.assertEqual(client_id("174", "o"), client_id("174", "o"))
         self.assertNotEqual(client_id("174", "o"), client_id("175", "o"))
@@ -150,18 +227,60 @@ class OpenShort(unittest.TestCase):
         self.assertNotIn("POST /fapi/v1/order", t.paths())
         self.assertNotIn("POST /fapi/v1/algoOrder", t.paths())
 
-    def test_recover_reports_an_entry_that_never_reached_the_book(self):
+    def test_missing_order_leaves_recovery_unresolved(self):
         e, t, _ = executor(Exchange())
-        self.assertIsNone(e.recover(TRADE, T0))
+        with self.assertRaises(BinanceError):
+            e.recover(TRADE, T0)
         self.assertEqual(t.paths(), ["GET /fapi/v1/order"])
 
-    def test_ambiguous_failure_queries_by_client_id_before_retrying(self):
+    def test_ambiguous_failure_queries_by_client_id_without_retrying(self):
         x = Exchange(lose_order_response=True)  # the order reaches the book, the response is a 503
         e, t, sleeps = executor(x)
         fill, _ = open_short(e)
         self.assertEqual(t.paths().count("POST /fapi/v1/order"), 1)
         self.assertEqual(t.paths()[-3:], ["POST /fapi/v1/order", "GET /fapi/v1/order", "POST /fapi/v1/algoOrder"])
         self.assertEqual((fill.qty, sleeps), (162.0, []))
+
+    def test_unknown_entry_with_missing_lookup_never_resubmits(self):
+        x = Exchange()
+        x.fail_next["POST /fapi/v1/order"] = [(503, {})]
+        e, t, _ = executor(x)
+        with self.assertRaises(BinanceError):
+            open_short(e)
+        with self.assertRaises(BinanceError):
+            e.recover(TRADE, T0)
+        self.assertEqual(t.paths().count("POST /fapi/v1/order"), 1)
+        self.assertNotIn("POST /fapi/v1/algoOrder", t.paths())
+        lookups = [r["params"]["origClientOrderId"] for r in t.requests if r["method"] == "GET"
+                   and r["path"] == "/fapi/v1/order"]
+        self.assertEqual(lookups, [client_id("174", "o")] * 2)
+
+    def test_partial_fill_cancels_remainder_and_protects_executed_quantity(self):
+        x = Exchange(ack_status="PARTIALLY_FILLED")
+        e, t, _ = executor(x)
+        fill, _ = open_short(e)
+        self.assertEqual((fill.qty, fill.px), (81.0, 0.12345))
+        self.assertEqual(t.paths().count("DELETE /fapi/v1/order"), 1)
+        self.assertEqual(x.orders[client_id("174", "o")]["status"], "CANCELED")
+        self.assertEqual((x.algo[0]["quantity"], x.algo[0]["triggerPrice"]), ("81", "0.1481"))
+        restarted, after, _ = executor(x)
+        self.assertEqual(restarted.recover(TRADE, T0), fill)
+        self.assertFalse(any(path.startswith("POST ") for path in after.paths()))
+
+    def test_lost_cancel_ack_reconciles_the_partial_fill(self):
+        x = Exchange(ack_status="PARTIALLY_FILLED")
+
+        def lost_cancel(request):
+            response = x(request)
+            if request["method"] == "DELETE" and request["path"] == "/fapi/v1/order":
+                return 503, {}
+            return response
+
+        e, t, _ = executor(lost_cancel)
+        fill, _ = open_short(e)
+        self.assertEqual(fill.qty, 81.0)
+        self.assertEqual(t.paths().count("DELETE /fapi/v1/order"), 1)
+        self.assertEqual(x.algo[0]["quantity"], "81")
 
     def test_existing_position_on_symbol_is_refused(self):
         e, t, _ = executor(Exchange(positions=[{"symbol": SYM, "positionAmt": "-5", "notional": "-0.6"}]))
@@ -195,7 +314,7 @@ class OpenShort(unittest.TestCase):
 
 
 class Rounding(unittest.TestCase):
-    F = ex.parse_filters(EXCHANGE_INFO, SYM)
+    F = executor(Exchange())[0].filters(SYM)
 
     def test_quantity_floors_to_step_and_respects_market_max(self):
         f = ex.Filters(Decimal("0.001"), Decimal("0.001"), Decimal("0.5"), Decimal("0.1"), Decimal("5"))
@@ -248,9 +367,8 @@ class RateLimits(unittest.TestCase):
         e, t, _ = executor(x)
         with self.assertRaises(BinanceError) as cm:
             e.require_one_way()
-        sig = t.requests[-1]["params"]["signature"]
-        for secret in ("test-secret", "test-key", sig):
-            self.assertNotIn(secret, str(cm.exception))
+        self.assertNotIn("signature", t.requests[-1]["params"])
+        self.assertNotIn("Invalid API-key", str(cm.exception))
 
 
 class Exits(unittest.TestCase):
@@ -264,13 +382,26 @@ class Exits(unittest.TestCase):
     def test_time_exit_closes_reduce_only_then_cancels_stop(self):
         x, e, t = self.opened()
         out = e.poll_exit(TRADE, T0 + HOLD_MIN * MIN)
-        self.assertEqual(t.paths(), ["GET /fapi/v1/order", "GET /fapi/v3/positionRisk", "GET /fapi/v1/order",
-                                     "POST /fapi/v1/order", "GET /fapi/v1/openAlgoOrders", "DELETE /fapi/v1/algoOrder"])
+        self.assertEqual(t.paths(), ["GET /fapi/v3/positionRisk", "POST /fapi/v1/order", "GET /fapi/v3/positionRisk",
+                                     "GET /fapi/v1/openAlgoOrders", "DELETE /fapi/v1/algoOrder"])
         close = next(r["params"] for r in t.requests if r["method"] == "POST")
         self.assertEqual((close["side"], close["type"], close["reduceOnly"], close["quantity"], close["newClientOrderId"]),
                          ("BUY", "MARKET", "true", "162", client_id("174", "c")))
         self.assertEqual(out.reason, "time")
         self.assertEqual(x.algo, [])
+
+    def test_partial_close_keeps_protection_until_flat(self):
+        x, e, t = self.opened()
+        x.fail_next["POST /fapi/v1/order"] = [(200, dict(clientOrderId=client_id("174", "c"), symbol=SYM,
+                                                        side="BUY", reduceOnly=True, status="PARTIALLY_FILLED",
+                                                        executedQty="81", avgPrice="0.12345", updateTime=T0))]
+        x.fail_next["GET /fapi/v3/positionRisk"] = [
+            (200, x.positions), (200, [{"symbol": SYM, "positionAmt": "-81"}])]
+        with self.assertRaises(BinanceError):
+            e.close(TRADE, T0, "manual")
+        self.assertEqual(t.paths().count("POST /fapi/v1/order"), 1)
+        self.assertNotIn("DELETE /fapi/v1/algoOrder", t.paths())
+        self.assertEqual(x.algo[0]["clientAlgoId"], client_id("174", "s"))
 
     def test_open_position_keeps_its_stop(self):
         x, e, t = self.opened()

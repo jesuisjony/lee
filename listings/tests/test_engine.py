@@ -213,15 +213,14 @@ class Cli(unittest.TestCase):
             self.assertIn("FAIL  n", out)
             self.assertTrue(os.path.exists(Path(d) / "listings.sqlite3"))
 
-    def test_binance_executor_without_keys_fails_clearly(self):
+    def test_binance_executor_without_whale_command_fails_clearly(self):
         with tempfile.TemporaryDirectory() as d:
             code, _, err = self.run_cli("tick", "--executor", "binance", env={"LISTINGS_STATE_DIR": d})
         self.assertEqual(code, 1)
-        self.assertIn("BINANCE_FUTURES_API_KEY", err)
+        self.assertIn("LISTINGS_WHALE_LIVE_COMMAND", err)
 
     def test_binance_executor_refuses_mainnet_without_live_flag(self):
-        env = {"BINANCE_FUTURES_BASE_URL": "https://fapi.binance.com", "BINANCE_FUTURES_API_KEY": "k",
-               "BINANCE_FUTURES_API_SECRET": "s"}
+        env = {"BINANCE_FUTURES_BASE_URL": "https://fapi.binance.com"}
         with tempfile.TemporaryDirectory() as d:
             code, _, err = self.run_cli("tick", "--executor", "binance", env={**env, "LISTINGS_STATE_DIR": d})
         self.assertEqual(code, 1)

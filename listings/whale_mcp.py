@@ -34,19 +34,17 @@ def _parse(stdout: str, action: str) -> dict:
     return payload
 
 
-class WhaleMCP:
+class _WhaleMCP:
     def __init__(self, command: str):
         self.command = command
 
-    def call(self, action: str, **params) -> dict:
-        if action not in PAPER_ACTIONS or params.get("mode", "paper") != "paper":
-            raise SkipEntry("unsupported whale paper action")
+    def _request(self, action, mode, params, **environment):
         requests = [
             {"id": 1, "method": "initialize", "params": {
                 "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "lee", "version": "1"}}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/call", "params": {
-                "name": "binance_perp", "arguments": {**params, "action": action, "mode": "paper"}}},
+                "name": "binance_perp", "arguments": {**params, "action": action, "mode": mode}}},
         ]
         try:
             command = shlex.split(self.command)
@@ -55,8 +53,24 @@ class WhaleMCP:
             data = "".join(json.dumps({"jsonrpc": "2.0", **r}, allow_nan=False) + "\n" for r in requests)
             with tempfile.TemporaryDirectory() as home:
                 proc = subprocess.run(command, input=data, encoding="utf-8", check=True, timeout=30,
-                                      cwd=home, env={"HOME": home, "PATH": os.getenv("PATH", os.defpath)},
+                                      cwd=home, env={"HOME": home, "PATH": os.getenv("PATH", os.defpath), **environment},
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             return _parse(proc.stdout, action)
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
-            raise SkipEntry("whale paper request failed") from None
+            raise SkipEntry("whale request failed") from None
+
+
+class WhaleMCP(_WhaleMCP):
+    def call(self, action: str, **params) -> dict:
+        if action not in PAPER_ACTIONS or params.get("mode", "paper") != "paper":
+            raise SkipEntry("unsupported whale paper action")
+        return self._request(action, "paper", params)
+
+
+class LiveWhaleMCP(_WhaleMCP):
+    def __init__(self, command: str, base_url: str):
+        super().__init__(command)
+        self.base_url = base_url
+
+    def call(self, action: str, **params) -> dict:
+        return self._request(action, "live", params, BINANCE_FUTURES_API_URL=self.base_url)

@@ -18,7 +18,7 @@ from listings import bench, cli, daemon, engine, latency, net
 from listings.core import MIN
 from listings.executors import BinanceFuturesExecutor, PaperExecutor, client_id
 from listings.market import Market, Upstream
-from listings.mock_fapi import FILL_MS, FakeAccount, MockFapi, env_for
+from listings.mock_fapi import FILL_MS, FakeAccount, MockFapi, MockWhale, env_for
 from listings.store import Store
 
 from .fakes import T0, TEST_LIMITS, TEST_USD, PublicApi
@@ -51,7 +51,7 @@ class Rig:
         if executor == "binance":
             self.mock = MockFapi(account or FakeAccount(), delay_ms).__enter__()
             test.addCleanup(self.mock.__exit__)
-            ex = BinanceFuturesExecutor(env_for(self.mock.url))
+            ex = BinanceFuturesExecutor(env_for(self.mock.url), venue=MockWhale(url=self.mock.url))
         else:
             self.mock = None
             ex = PaperExecutor(market, usd=TEST_USD)
@@ -139,7 +139,7 @@ class LiveFirePath(unittest.TestCase):
     def test_prewarm_happens_at_arming_not_at_entry(self):
         r = self.armed()
         paths = r.mock.paths()
-        for p in ("GET /fapi/v1/time", "GET /fapi/v1/exchangeInfo", "GET /fapi/v1/positionSide/dual",
+        for p in ("GET /fapi/v1/exchangeInfo", "GET /fapi/v1/positionSide/dual",
                   "POST /fapi/v1/leverage", "POST /fapi/v1/marginType", "GET /fapi/v3/positionRisk",
                   "GET /fapi/v1/premiumIndex"):
             self.assertIn(p, paths)
@@ -176,7 +176,7 @@ class LiveFirePath(unittest.TestCase):
         row = r.row()
         self.assertEqual((row["state"], row["exit_reason"]), ("closed", "stop_failed"))
         closes = [q["params"] for q in r.mock.requests if q["path"] == "/fapi/v1/order" and q["method"] == "POST"]
-        self.assertEqual([(c["side"], c.get("reduceOnly")) for c in closes], [("SELL", None), ("BUY", "true")])
+        self.assertEqual([(c["side"], c.get("reduceOnly")) for c in closes], [("SELL", "false"), ("BUY", "true")])
         self.assertEqual(acct._amt(), "0")
         self.assertTrue(any("stop placement failed" in n for n in r.ctx.notes))
 
@@ -206,19 +206,17 @@ class PaperEqualsLive(unittest.TestCase):
         r.at(ENTRY)
         return r
 
-    def test_same_stages_and_same_signed_request(self):
+    def test_same_stages_and_same_whale_arguments(self):
         paper, live = self.run_to_open("paper"), self.run_to_open("binance")
         self.assertEqual(paper.stages(), live.stages())
         self.assertEqual((paper.row()["state"], paper.row()["entry_px"]), ("open", 0.12345))
 
-        def unsigned(q):
-            return [kv for kv in q.split("&") if not kv.startswith(("timestamp=", "signature=", "quantity="))]
-
-        live_order = next(q["query"] for q in live.mock.requests if q["path"] == "/fapi/v1/order")
-        self.assertEqual(unsigned(paper.ex.sent[0]), unsigned(live_order))
-        live_stop = next(q["query"] for q in live.mock.requests if q["path"] == "/fapi/v1/algoOrder")
-        self.assertEqual([k.split("=")[0] for k in paper.ex.sent[1].split("&")],
-                         [k.split("=")[0] for k in live_stop.split("&")])
+        calls = [r for r in live.ex.venue.calls if r["action"] in ("order", "algo_order")]
+        self.assertEqual(len(calls), len(paper.ex.sent))
+        for simulated, request in zip(paper.ex.sent, calls):
+            self.assertEqual(set(simulated) | {"action"}, set(request))
+            for key in simulated.keys() - {"quantity", "triggerPrice"}:
+                self.assertEqual(simulated[key], request[key])
 
 
 class Ingest(unittest.TestCase):

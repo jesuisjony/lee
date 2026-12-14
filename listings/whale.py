@@ -56,7 +56,7 @@ class WhalePaperExecutor(PaperExecutor):
         plan = self._call("set_margin_leverage", "paper_ok", "plan", symbol, leverage=1)
         if plan.get("marginType") != "ISOLATED" or plan.get("leverage") != 1:
             raise SkipEntry("invalid whale margin plan")
-        return WhalePrepared(symbol, _positive(self.usd) / mark, float(mark), "", "", tick)
+        return WhalePrepared(symbol, _positive(self.usd) / mark, float(mark), {}, {}, tick)
 
     def _order(self, trade: dict, closing: bool) -> tuple[float, Decimal]:
         side = "BUY" if closing else "SELL"

@@ -17,7 +17,7 @@ from . import engine, latency, net
 from .core import MIN
 from .executors import BinanceFuturesExecutor, PaperExecutor
 from .market import Market
-from .mock_fapi import FakeAccount, MockFapi, env_for
+from .mock_fapi import FakeAccount, MockFapi, MockWhale, env_for
 from .store import Store
 
 T0 = 1_800_000_000_000  # a whole minute
@@ -46,7 +46,7 @@ def run(runs: int = 200, delay_ms: float = 2.0, executor: str = "binance") -> di
     market = Market(offline_public)
     with MockFapi(FakeAccount(), delay_ms) as mock, tempfile.TemporaryDirectory() as d:
         store = Store.open(Path(d))
-        ex = (BinanceFuturesExecutor(env_for(mock.url)) if executor == "binance" else PaperExecutor(market))
+        ex = (BinanceFuturesExecutor(env_for(mock.url), venue=MockWhale(url=mock.url)) if executor == "binance" else PaperExecutor(market))
         ctx = engine.Ctx(store, market, {executor: ex}, executor, ENTRY_MS)
         eng = engine.Engine(ctx)
         ex.refresh()  # the daemon's periodic exchangeInfo refresh

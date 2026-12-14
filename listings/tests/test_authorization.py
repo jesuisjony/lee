@@ -8,16 +8,16 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from listings.executors import BinanceFuturesExecutor, LiveRefused, RECV_WINDOW, client_id
-from listings.mock_fapi import SYM, FakeAccount
+from listings.executors import BinanceError, BinanceFuturesExecutor, LiveRefused, client_id
+from listings.mock_fapi import SYM, FakeAccount, MockWhale
 
 from .fakes import Transport
 from .test_binance import ENV, TRADE
 
 BASE = "https://venue.invalid"
-CANCEL = ["DELETE", "/fapi/v1/algoOrder",
-          f"symbol={SYM}&clientAlgoId={client_id(TRADE['id'], 's')}&recvWindow={RECV_WINDOW}"]
-SETUP = ["POST", "/fapi/v1/leverage", f"symbol={SYM}&leverage=1&recvWindow={RECV_WINDOW}"]
+CANCEL = ["POST", "/binance_perp/cancel_algo",
+          json.dumps(dict(symbol=SYM, clientAlgoId=client_id(TRADE["id"], "s")), sort_keys=True)]
+SETUP = ["POST", "/binance_perp/set_margin_leverage", json.dumps(dict(symbol=SYM, leverage=1), sort_keys=True)]
 
 
 class ApprovalTests(unittest.TestCase):
@@ -49,7 +49,7 @@ class ApprovalTests(unittest.TestCase):
         return dict(self.env, LISTINGS_APPROVAL=raw, LISTINGS_APPROVAL_SIGNATURE=signature.hex())
 
     def executor(self, env):
-        return BinanceFuturesExecutor(env, transport=self.transport)
+        return BinanceFuturesExecutor(env, venue=MockWhale(self.transport))
 
     def test_unapproved_writes_never_reach_transport(self):
         good = self.approved()
@@ -75,8 +75,8 @@ class ApprovalTests(unittest.TestCase):
     def test_network_failure_consumes_approval_before_retry(self):
         env = self.approved()
         self.transport = Transport(lambda request: (503, {}) if request["method"] == "POST" else (200, {}))
-        executor = BinanceFuturesExecutor(env, transport=self.transport, sleep=lambda delay: None)
-        with self.assertRaises(LiveRefused):
+        executor = BinanceFuturesExecutor(env, venue=MockWhale(self.transport), sleep=lambda delay: None)
+        with self.assertRaises(BinanceError):
             executor.arm(TRADE)
         with self.assertRaises(LiveRefused):
             self.executor(env).arm(TRADE)
@@ -100,6 +100,7 @@ class ApprovalTests(unittest.TestCase):
         executor.cancel_stop(TRADE)
         with self.assertRaises(LiveRefused):
             self.executor(env).arm(TRADE)
+        executor.arm(TRADE)
         with self.assertRaises(LiveRefused):
             executor.arm(TRADE)
         self.assertEqual(self.transport.paths().count("POST /fapi/v1/leverage"), 1)

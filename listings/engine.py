@@ -248,7 +248,7 @@ class Engine:
         return self.ctx.store.update(t["id"], self.ctx.now_ms, state="waiting_first_krw_trade", market=core.krw_market(ev))
 
     def prepare(self, t: dict) -> None:
-        """Build the signed-ready order ahead of time. A skip found here is only a forecast: the
+        """Build the order arguments ahead of time. A skip found here is only a forecast: the
         entry decides with a fresh prepare if this one is missing or stale."""
         try:
             self.prepared[t["id"]] = (self.ex.prepare(t), time.monotonic())
@@ -283,6 +283,9 @@ class Engine:
         if ctx.store.has_stage(tid, "decision"):
             try:
                 fill = self.ex.recover(t, now)
+            except StopFailed as exc:
+                self.note(t, str(exc))
+                return finish(ctx, self.opened(t, exc.fill, proxy=False), exc.exit)
             except SkipEntry as exc:
                 return self.skip(t, str(exc))
             if fill:

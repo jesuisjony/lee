@@ -6,11 +6,14 @@ WAL mode lets them read and write without blocking the loop for long."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
+from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 
-from . import latency
+from . import core, latency
 from .core import Event
 
 STATES = ("pending", "waiting_first_krw_trade", "open", "closed", "stopped", "skipped")
@@ -80,6 +83,66 @@ class Store:
     def rows(self, states: tuple[str, ...] = STATES) -> list[dict]:
         q = f"SELECT * FROM trades WHERE state IN ({','.join('?' * len(states))}) ORDER BY recv_ms, id"
         return [dict(r) for r in self.db.execute(q, states)]
+
+    def readiness_report(self, candidate: str, start: date, expected_ids: list[str], blocked_id: str,
+                         recovered_id: str, *, as_of: date, limits: core.Limits = core.Limits()) -> dict:
+        day_ms = 24 * core.HOUR
+        epoch = date(1970, 1, 1)
+        first_ms = (start - epoch).days * day_ms
+        cutoff_ms = (as_of - epoch).days * day_ms
+        end_ms = first_ms + 7 * day_ms
+        counts = Counter(expected_ids)
+        duplicates = {tid for tid, count in counts.items() if count > 1}
+        query = ("SELECT id, symbol, state, reason, executor, entry_ms, entry_px, qty, exit_ms, net_pct, updated_ms"
+                 " FROM trades WHERE id IN (SELECT value FROM json_each(?))")
+        rows = {r["id"]: r for r in self.db.execute(query, (json.dumps([*counts, blocked_id]),))}
+        gaps = []
+        entries = set()
+        days = set()
+        nets = []
+        recovered_ms = None
+        for tid in counts:
+            row = rows.get(tid)
+            if not row or row["executor"] != "paper" or row["state"] not in DONE:
+                gaps.append(tid)
+                continue
+            entry, exit_ms, net = row["entry_ms"], row["exit_ms"], row["net_pct"]
+            if (not isinstance(entry, int) or not first_ms <= entry < end_ms
+                    or not isinstance(exit_ms, int) or not entry <= exit_ms < cutoff_ms
+                    or not isinstance(net, (float, int)) or not math.isfinite(net)):
+                gaps.append(tid)
+                continue
+            key = row["symbol"], entry
+            if key in entries:
+                duplicates.add(tid)
+                continue
+            entries.add(key)
+            days.add((entry - first_ms) // day_ms)
+            nets.append(net)
+            if tid == recovered_id:
+                recovered_ms = entry
+
+        blocked = rows.get(blocked_id)
+        rehearsed = (blocked is not None and blocked["state"] == "skipped" and blocked["reason"] == "kill_switch"
+                     and blocked["executor"] in (None, "paper") and blocked["entry_px"] is None and blocked["qty"] is None
+                     and isinstance(blocked["updated_ms"], int) and recovered_ms is not None
+                     and first_ms <= blocked["updated_ms"] < recovered_ms)
+        gates = {gate.name: gate.passed for gate in core.gates(nets, limits)}
+        missing = [(start + timedelta(days=i)).isoformat() for i in range(7) if i not in days]
+        return {
+            "candidate": candidate,
+            "expected_ids": list(expected_ids),
+            "start": start.isoformat(),
+            "as_of": as_of.isoformat(),
+            "missing_days": missing,
+            "gaps": gaps,
+            "duplicates": sorted(duplicates),
+            "summary": core.summarize(nets),
+            "gates": gates,
+            "rehearsal": {"blocked_id": blocked_id, "recovered_id": recovered_id, "passed": rehearsed},
+            "can_request_approval": bool(candidate.strip()) and end_ms <= cutoff_ms and rehearsed
+                                    and not (missing or gaps or duplicates) and all(gates.values()),
+        }
 
     def recent_old_symbol(self, symbol: str, recv_ms: int, lookback_ms: int) -> bool:
         return self.db.execute(

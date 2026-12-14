@@ -109,13 +109,33 @@ Set `LISTINGS_WHALE_COMMAND` to the local whale MCP server command, such as `nod
 
 Keep the same setting for `watch`, `tick` and `flatten-all` while paper trades are open. Both executors use the paper ledger. Whale provides public market data and simulates orders. Lee assumes one-way mode locally because whale's `position_mode` requires a signed read. Lee stores confirmed fills, checks stops against candles and computes PnL.
 
+## Approval for a live test
+
+A qualifying paper run lets Jhonny review a test. It never authorizes a write. Paper, Binance testnet and the local MockFapi simulator need no approval.
+
+Lee compares `LISTINGS_RUN_ID` and `LISTINGS_TEST_ID` with the reviewed identifiers in `LISTINGS_APPROVAL`. This JSON object has exactly these fields.
+
+| Field | Required value |
+|---|---|
+| `strategy` | `lee` |
+| `run_id`, `test_id` | Reviewed run and unique test identifiers |
+| `base_url` | Executor base URL without a trailing slash |
+| `expires_at` | Expiry in Unix seconds as an integer |
+| `actions` | Distinct arrays of HTTP method, path and exact URL-encoded query before timestamp and signature |
+
+Lee verifies `LISTINGS_APPROVAL_SIGNATURE` as the lowercase hex HMAC-SHA256 of the exact UTF-8 JSON using `LISTINGS_APPROVAL_SECRET`. Only Jhonny’s signing process and the trusted verifier should have that secret. Anyone with it can issue approvals.
+
+All Lee processes must share the same persistent SQLite file at the absolute path in `LISTINGS_APPROVAL_DB`. Replacing it loses replay protection. Lee claims the test before its first matching write. Only that executor can send the remaining approved actions, each once before expiry. A failed send still consumes the action. A restart requires a fresh test and approval.
+
+Scope includes setup, entry, protection, cancellation and exit. If a fill changes the stop parameters, Lee refuses an unmatched stop. Expiry can also block exits. Keep live trading off until recovery is covered.
+
 ## Safety model
 
 1. **Paper is the default.** `watch`, `tick` and `flatten-all` use the configured paper executor unless you pass `--executor binance`.
-2. **One gate for live trading.** `executors.live_config()` is the only place that decides it. Testnet is the default. Any other base URL needs `LISTINGS_LIVE=true`. Keys are required. Caps can only go down from the hard ceilings.
+2. **Live trading requires Jhonny’s approval for each test.** Testnet is the default. Any other base URL needs `LISTINGS_LIVE=true`. Keys are required. Caps can only go down from the hard ceilings.
 3. **Caps.** Every entry is sized at or below the per-trade cap from the mark price, floored to the lot step. The prepare step sums `|notional|` over all account positions plus the new order and refuses anything over the total cap. A symbol that already has a position and an account in hedge mode are refused.
 4. **Idempotent orders.** Client ids derive from the event id. Any retry or restart looks the order up first.
-5. **Exchange-side stop.** Placed right after the entry ack. If it fails, the position is closed reduce-only at once.
+5. **Exchange-side stop.** Placed right after the entry ack. On exchange failure Lee attempts a reduce-only close. Both writes require approval in live mode.
 6. **Kill switch.** `LISTINGS_KILL=1` or a `KILL` file in the state dir skips new entries.
 7. **No secrets in output or in the repo.** Errors carry the path, HTTP status and Binance code, never the query string, key or secret.
 

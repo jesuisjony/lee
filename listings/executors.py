@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import random
+import re
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from decimal import ROUND_DOWN, Decimal
 from typing import Callable, Protocol
 
 from . import net
+from .authorization import ApprovalRefused, LiveApproval
 from .core import HOLD_MIN, MIN, STOP_PCT, Exit, Fill, simulate_exit
 from .market import Market, Upstream, user_agent
 
@@ -229,8 +231,6 @@ def _cap(env, name: str, hard: float) -> float:
 
 
 def live_config(env) -> LiveConfig:
-    """The single gate for live trading. Testnet is the default; any other base URL, mainnet
-    included, needs LISTINGS_LIVE=true."""
     base = (env.get("BINANCE_FUTURES_BASE_URL") or TESTNET_URL).rstrip("/")
     if base != TESTNET_URL and env.get("LISTINGS_LIVE") != "true":
         raise LiveRefused(f"refusing {base}: only {TESTNET_URL} is allowed unless LISTINGS_LIVE=true")
@@ -303,6 +303,10 @@ class BinanceFuturesExecutor:
     def __init__(self, env, transport: Transport = net.transport, sleep=time.sleep,
                  clock_ms=lambda: int(time.time() * 1000), rng: random.Random | None = None, retries: int = 4):
         self.cfg = live_config(env)
+        base = self.cfg.base_url
+        mock = (re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base)
+                and self.cfg.api_key == "mock-key" and self.cfg.api_secret == "mock-secret")
+        self.approval = None if base == TESTNET_URL or mock else LiveApproval(env, base)
         self.transport, self.sleep, self.clock_ms = transport, sleep, clock_ms
         self.rng = rng or random.Random()
         self.retries = retries
@@ -320,8 +324,15 @@ class BinanceFuturesExecutor:
         delay = min(30.0, 2.0 ** attempt) * (0.5 + self.rng.random() / 2)
         return max(delay, retry_after or 0.0)
 
-    def _send(self, method: str, path: str, query: str):
+    def _send(self, method: str, path: str, query: str, signed_: bool = True):
         """One request. Raises BinanceError on a network error or HTTP >= 400."""
+        if self.approval is not None and method != "GET":
+            try:
+                self.approval.authorize(method, path, query)
+            except ApprovalRefused:
+                raise LiveRefused("live action requires a matching unused approval") from None
+        if signed_:
+            query = signed(query, self.now_ms(), self._mac)
         try:
             status, hdrs, body = self.transport(method, f"{self.cfg.base_url}{path}?{query}", self._headers)
         except (OSError, http.client.HTTPException) as exc:
@@ -342,7 +353,7 @@ class BinanceFuturesExecutor:
         for attempt in range(retries + 1):
             base = urllib.parse.urlencode(list(params or []) + ([("recvWindow", RECV_WINDOW)] if signed_ else []))
             try:
-                return self._send(method, path, signed(base, self.now_ms(), self._mac) if signed_ else base)
+                return self._send(method, path, base, signed_)
             except BinanceError as err:
                 if not err.retryable or attempt == retries:
                     raise
@@ -460,11 +471,10 @@ class BinanceFuturesExecutor:
         cannot be placed, the position is closed reduce-only at once and StopFailed is raised."""
         sym, cid = prep.symbol, client_id(trade["id"], "o")
         for attempt in (0, 1):
-            q = signed(prep.order, self.now_ms(), self._mac)
             if attempt == 0:
                 mark("order_sent")
             try:
-                order = self._send("POST", "/fapi/v1/order", q)
+                order = self._send("POST", "/fapi/v1/order", prep.order)
                 break
             except BinanceError as err:
                 if not err.retryable or attempt:
@@ -481,7 +491,7 @@ class BinanceFuturesExecutor:
         mark("stop_sent")
         try:
             self._send("POST", "/fapi/v1/algoOrder",
-                       signed(stop_query(prep, qty, stop_price(px, self.filters(sym).tick)), self.now_ms(), self._mac))
+                       stop_query(prep, qty, stop_price(px, self.filters(sym).tick)))
         except BinanceError as err:
             entry_ms = int(order.get("updateTime") or now_ms)
             exit_ = self.close({**trade, "entry_ms": entry_ms}, self.now_ms(), "stop_failed")

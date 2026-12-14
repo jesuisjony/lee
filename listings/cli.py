@@ -23,6 +23,7 @@ from .engine import ingest_records, records
 from .executors import BinanceError, BinanceFuturesExecutor, LiveRefused, PaperExecutor, hard_caps
 from .market import Market, Upstream, http_json
 from .store import Store, state_dir
+from .whale import WhalePaperExecutor
 
 EXIT_OK, EXIT_INPUT, EXIT_UPSTREAM = 0, 1, 2
 BACKFILL_PAGE = 1000
@@ -76,9 +77,12 @@ def backfill(store: Store, since: str, env) -> dict:
         cursor = max(int(r["id"]) for r in page)
 
 
-def build_executors(market: Market, choice: str, env) -> dict:
+def build_executors(market: Market, choice: str, env, store: Store | None = None) -> dict:
     """Paper is always present, so paper positions keep being managed next to a live run."""
-    executors = {"paper": PaperExecutor(market, usd=hard_caps(env)[0])}
+    command = env.get("LISTINGS_WHALE_COMMAND", "").strip()
+    usd = hard_caps(env)[0]
+    paper = WhalePaperExecutor(market, command, usd=usd, store=store) if command else PaperExecutor(market, usd=usd)
+    executors = {"paper": paper}
     if choice == "binance":
         executors["binance"] = BinanceFuturesExecutor(env)
     return executors
@@ -115,7 +119,7 @@ def format_report(rep: dict) -> str:
 
 def build_ctx(store: Store, choice: str, env, directory: Path) -> engine.Ctx:
     market = Market()
-    executors = build_executors(market, choice, env)
+    executors = build_executors(market, choice, env, store)
     return engine.Ctx(store, market, executors, choice, executors[choice].now_ms(), kill=kill_switch(env, directory),
                       limits=core.Limits.from_env(env),
                       max_entry_lag_ms=int(float(env.get("LISTINGS_MAX_ENTRY_LAG_MIN", 10)) * MIN)

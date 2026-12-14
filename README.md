@@ -40,7 +40,7 @@ alert service ──> Cloudflare Worker (worker/) ──> stored in D1, forwarde
                                                                           │
                               Upbit / Bithumb 1m candles, Binance public data
                                                                           │
-                                         PaperExecutor  or  BinanceFuturesExecutor
+                                         PaperExecutor, WhalePaperExecutor or BinanceFuturesExecutor
                                                                           │
                                                           SQLite ledger (state dir)
 ```
@@ -103,9 +103,15 @@ Keep `watch` alive with any process supervisor (a systemd user unit with `Restar
 
 The defaults for caps, max-open and pause rules are neutral placeholders, not production values. Choose your own. A go-live gate that is unset never passes. `median_ex_best` (median after dropping the best trade is positive) is always checked.
 
+## Optional whale paper execution
+
+Set `LISTINGS_WHALE_COMMAND` to the local whale MCP server command, such as `node /path/to/whale/dist/src/mcp-server.js`. Use absolute file paths because the child runs in a temporary directory. Leave the variable unset for the built-in simulator.
+
+Keep the same setting for `watch`, `tick` and `flatten-all` while paper trades are open. Both executors use the paper ledger. Whale provides public market data and simulates orders. Lee assumes one-way mode locally because whale's `position_mode` requires a signed read. Lee stores confirmed fills, checks stops against candles and computes PnL.
+
 ## Safety model
 
-1. **Paper is the default.** `watch`, `tick` and `flatten-all` use `PaperExecutor` unless you pass `--executor binance`.
+1. **Paper is the default.** `watch`, `tick` and `flatten-all` use the configured paper executor unless you pass `--executor binance`.
 2. **One gate for live trading.** `executors.live_config()` is the only place that decides it. Testnet is the default. Any other base URL needs `LISTINGS_LIVE=true`. Keys are required. Caps can only go down from the hard ceilings.
 3. **Caps.** Every entry is sized at or below the per-trade cap from the mark price, floored to the lot step. The prepare step sums `|notional|` over all account positions plus the new order and refuses anything over the total cap. A symbol that already has a position and an account in hedge mode are refused.
 4. **Idempotent orders.** Client ids derive from the event id. Any retry or restart looks the order up first.

@@ -109,6 +109,17 @@ Set `LISTINGS_WHALE_COMMAND` to the local whale MCP server command, such as `nod
 
 Keep the same setting for `watch`, `tick` and `flatten-all` while paper trades are open. Both executors use the paper ledger. Whale provides public market data and simulates orders. Lee assumes one-way mode locally because whale's `position_mode` requires a signed read. Lee stores confirmed fills, checks stops against candles and computes PnL.
 
+## Paper readiness and stop rehearsal
+
+Keep a separate Lee paper ledger for each candidate. Record the expected entry IDs from the candidate's signal log before checking results. The ledger has no candidate column, so the caller supplies the candidate label and the full list of expected entries.
+
+1. During the paper week, create a `KILL` file in the candidate's state directory. This blocks new entries. It leaves existing positions under management.
+2. Confirm that Lee skipped an eligible event with reason `kill_switch` and no fill. Save its ID separately as `blocked_id`.
+3. Remove the rehearsal file in the paper directory. Confirm that a fresh event opens and finishes in paper mode. Include its `recovered_id` in `expected_ids`.
+4. Call `store.readiness_report(candidate, start, expected_ids, blocked_id, recovered_id, as_of=as_of, limits=core.Limits.from_env(env))`. Pass UTC dates for the first day and the exclusive reporting cutoff. Keep the returned report with the private paper ledger.
+
+Lee checks for completed paper entries on each day of the week. Review missing days, unresolved or invalid entries in `gaps`, repeated IDs, and duplicate symbol and entry-time pairs. Unset performance gates fail. A true `can_request_approval` means you can ask Jhonny for a separate review. The report sends no request and places no orders.
+
 ## Approval for a live test
 
 A qualifying paper run lets Jhonny review a test. It never authorizes a write. Paper, Binance testnet and the local MockFapi simulator need no approval.

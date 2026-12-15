@@ -48,7 +48,29 @@ def performance(returns):
     return wins / count, drawdown, equity - 1
 
 
+def equal_symbol_bootstrap(events):
+    """Exact empirical bootstrap of the equal-symbol mean for a small fixture."""
+    from collections import defaultdict
+    from itertools import product
+    from statistics import fmean
+
+    groups = defaultdict(list)
+    for symbol, value in events:
+        if not symbol.strip() or not isfinite(value):
+            raise ValueError("Invalid event")
+        groups[symbol].append(value)
+    n = len(groups)
+    if not 2 <= n <= 7:
+        raise ValueError("Exact enumeration requires two through seven symbols")
+    means = [fmean(groups[key]) for key in sorted(groups)]
+    samples = sorted(fmean(draw) for draw in product(means, repeat=n))
+    edge = len(samples) // 40
+    return fmean(means), samples[edge], samples[-1-edge]
+
+
 if __name__ == "__main__":
     print("Win rate {:.2%}, max drawdown {:.2%}, PnL {:+.2%}".format(*performance(study_returns())))
     print("Distinct symbols {}, omission range {:+.2%} to {:+.2%}".format(
         *symbol_sensitivity(study_events())))
+    print("Equal-symbol mean {:+.2f}%, empirical interval {:+.2f}% to {:+.2f}%".format(
+        *equal_symbol_bootstrap(study_events())))

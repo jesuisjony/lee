@@ -18,3 +18,11 @@ class PaperReport(unittest.TestCase):
     def test_no_completed_events(self):
         with self.assertRaises(ValueError):
             performance([])
+
+    def test_omit_all_events_for_each_symbol(self):
+        from listings.paper_report import symbol_sensitivity
+
+        self.assertEqual(symbol_sensitivity(iter([("A", 100), ("B", -50), ("A", 50)])),
+                         (2, -.5, 2.))
+        with self.assertRaises(ValueError):
+            symbol_sensitivity([("A", 0), ("A", 1)])

@@ -26,3 +26,13 @@ class PaperReport(unittest.TestCase):
                          (2, -.5, 2.))
         with self.assertRaises(ValueError):
             symbol_sensitivity([("A", 0), ("A", 1)])
+
+    def test_symbol_bootstrap_weights_each_symbol_once(self):
+        from listings.paper_report import equal_symbol_bootstrap
+
+        rows = [("A", 2), ("B", -1), ("A", 4)]
+        self.assertEqual(equal_symbol_bootstrap(reversed(rows)), (1, -1, 3))
+        for invalid in ([], rows[:1], rows + [("B", float("nan"))],
+                        [(str(i), 0) for i in range(8)]):
+            with self.assertRaises(ValueError):
+                equal_symbol_bootstrap(invalid)

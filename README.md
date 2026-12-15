@@ -177,3 +177,9 @@ CI runs the same script through the shared `verify / verify` gate. The script ru
 - The HTTP ingest queue is in memory. A 202 means queued. A crash before the loop drains it loses the record, so the alert source should retry, or use the drop directory.
 - Live funding uses the public funding rate, not the account's actual funding income.
 - Pause and max-open count every executor, so a paper loss streak also pauses live entries.
+
+### Historical paper replay
+
+Run `python3 -m listings.paper_report` from the repository root. The report reads the completed KRW listing short outcomes used by the ledger replay tests, including stops, funding and the study cost model. It skips incomplete outcomes. No exchange connection is needed.
+
+In fixture order the eight completed events yielded an 87.50% win rate, 20.57% maximum drawdown and +88.15% compounded PnL. Drawdown compares each closing equity value with the highest value so far, including the initial baseline. This is a small event study. Concurrent exchange listings are treated sequentially, so the result does not represent a time-aligned portfolio or intratrade drawdown.

@@ -1,0 +1,20 @@
+import unittest
+
+from listings.paper_report import performance, study_returns
+
+
+class PaperReport(unittest.TestCase):
+    def test_completed_events(self):
+        results = list(study_returns())
+        self.assertEqual(len(results), 8)
+        win, drawdown, pnl = performance(results)
+        self.assertEqual(win, .875)
+        self.assertAlmostEqual(drawdown, .2057, places=4)
+        self.assertAlmostEqual(pnl, .8815, places=4)
+
+    def test_recovery_does_not_erase_drawdown(self):
+        self.assertEqual(performance([-50, 100]), (.5, .5, 0))
+
+    def test_no_completed_events(self):
+        with self.assertRaises(ValueError):
+            performance([])

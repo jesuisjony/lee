@@ -183,3 +183,9 @@ CI runs the same script through the shared `verify / verify` gate. The script ru
 Run `python3 -m listings.paper_report` from the repository root. The report reads the completed KRW listing short outcomes used by the ledger replay tests, including stops, funding and the study cost model. It skips incomplete outcomes. No exchange connection is needed.
 
 In fixture order the eight completed events yielded an 87.50% win rate, 20.57% maximum drawdown and +88.15% compounded PnL. Drawdown compares each closing equity value with the highest value so far, including the initial baseline. This is a small event study. Concurrent exchange listings are treated sequentially, so the result does not represent a time-aligned portfolio or intratrade drawdown.
+
+The fixture contains nine rows, one unfinished. Six distinct symbols account for eight completed outcomes. Weighting each symbol equally gives a mean of +8.06% after the study's 0.60% cost. The empirical symbol bootstrap spans −4.76% to +17.74% and assumes independent symbols. Shared market conditions could violate that assumption.
+
+Increasing every round-trip cost by one percentage point reduces each arithmetic mean by one point, holding fills, stops and funding fixed. The equal-symbol mean reaches zero at 8.66% **total** cost. Removing one symbol at a time, including all its listings, gives break-even costs of 5.51% to 14.00% for the remaining event-weighted mean. These are retrospective sensitivities. They do not estimate attainable fills or account for variable slippage.
+
+The fixture has no observation, entry or exit timestamps. Its row order cannot establish chronology or an out-of-sample result. A prospective audit needs independently recorded observations after a frozen cutoff and before entry. Use `listings.event_audit.prospective_cohort` to check that ordering and count unfinished entries separately at review time. The repository supplies no such independent cohort.

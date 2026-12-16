@@ -9,7 +9,8 @@ stamp_file=$(git rev-parse --git-path claude-verify-ok 2>/dev/null) || stamp_fil
 stamp() {
   {
     git rev-parse HEAD
-    git diff HEAD
+    git diff --binary HEAD
+    git ls-files -z --others --exclude-standard
     git ls-files -z --others --exclude-standard | xargs -0 git hash-object --
   } 2>/dev/null | git hash-object --stdin 2>/dev/null
 }

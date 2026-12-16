@@ -4,7 +4,8 @@ import csv
 from pathlib import Path
 from math import isfinite
 
-from .core import net_pct
+from .core import COST_PCT, net_pct
+from .event_audit import concentration
 
 
 def study_events():
@@ -29,6 +30,14 @@ def symbol_sensitivity(events):
     paths = [performance(value for key, value in rows if key != symbol)[2]
              for symbol in symbols]
     return len(symbols), min(paths), max(paths)
+
+
+def break_even_costs(events):
+    """Total flat round-trip cost (%) that zeros each arithmetic mean."""
+    groups = concentration(events)
+    return tuple(COST_PCT + groups[key] for key in (
+        "equal_symbol_mean", "leave_one_out_min", "leave_one_out_max"
+    ))
 
 
 def performance(returns):
@@ -74,3 +83,7 @@ if __name__ == "__main__":
         *symbol_sensitivity(study_events())))
     print("Equal-symbol mean {:+.2f}%, empirical interval {:+.2f}% to {:+.2f}%".format(
         *equal_symbol_bootstrap(study_events())))
+    print("Break-even round-trip cost (equal-symbol mean) {:+.2f}%, "
+          "event mean omitting one symbol {:+.2f}% to {:+.2f}%".format(
+              *break_even_costs(study_events())))
+    print("Retrospective only. The fixture lacks timestamps for chronological validation.")

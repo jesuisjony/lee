@@ -1,0 +1,14 @@
+name: scan-public-text
+
+on:
+  issues:
+    types: [opened, edited]
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  public-text:
+    uses: jesuisjony/binah/.github/workflows/public-text.yml@main

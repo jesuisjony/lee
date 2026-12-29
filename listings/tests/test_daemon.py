@@ -18,7 +18,7 @@ from listings import bench, cli, daemon, engine, latency, net
 from listings.core import MIN
 from listings.executors import BinanceFuturesExecutor, PaperExecutor, client_id
 from listings.market import Market, Upstream
-from listings.mock_fapi import FILL_MS, FakeAccount, MockFapi, MockWhale, env_for
+from listings.mock_fapi import FILL_MS, FakeAccount, MockFapi, env_for
 from listings.store import Store
 
 from .fakes import T0, TEST_LIMITS, TEST_USD, PublicApi
@@ -51,7 +51,7 @@ class Rig:
         if executor == "binance":
             self.mock = MockFapi(account or FakeAccount(), delay_ms).__enter__()
             test.addCleanup(self.mock.__exit__)
-            ex = BinanceFuturesExecutor(env_for(self.mock.url), venue=MockWhale(url=self.mock.url))
+            ex = BinanceFuturesExecutor(env_for(self.mock.url))
         else:
             self.mock = None
             ex = PaperExecutor(market, usd=TEST_USD)
@@ -206,17 +206,20 @@ class PaperEqualsLive(unittest.TestCase):
         r.at(ENTRY)
         return r
 
-    def test_same_stages_and_same_whale_arguments(self):
+    def test_same_stages_and_same_order_fields(self):
         paper, live = self.run_to_open("paper"), self.run_to_open("binance")
         self.assertEqual(paper.stages(), live.stages())
         self.assertEqual((paper.row()["state"], paper.row()["entry_px"]), ("open", 0.12345))
 
-        calls = [r for r in live.ex.venue.calls if r["action"] in ("order", "algo_order")]
+        calls = [r["params"] for r in live.mock.requests
+                 if r["path"] in ("/fapi/v1/order", "/fapi/v1/algoOrder") and r["method"] == "POST"]
         self.assertEqual(len(calls), len(paper.ex.sent))
         for simulated, request in zip(paper.ex.sent, calls):
-            self.assertEqual(set(simulated) | {"action"}, set(request))
+            fields = request.keys() - {"signature", "timestamp", "recvWindow"}
+            self.assertEqual(set(simulated), fields)
             for key in simulated.keys() - {"quantity", "triggerPrice"}:
-                self.assertEqual(simulated[key], request[key])
+                value = simulated[key]
+                self.assertEqual(str(value).lower() if isinstance(value, bool) else str(value), request[key])
 
 
 class Ingest(unittest.TestCase):

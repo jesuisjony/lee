@@ -83,19 +83,23 @@ def _event(t: dict) -> Event:
                  t["detected_ms"], t["recv_ms"])
 
 
+def ledger_pause(done: list[dict], as_of_ms: int, limits: core.Limits) -> str | None:
+    return (core.pause_reason([r["net_pct"] for r in done], limits)
+            or core.realized_loss_pause(done, as_of_ms, limits))
+
+
 def entry_block(ctx: Ctx, t: dict, entry_ms: int) -> str | None:
-    """Why an entry at entry_ms must not happen. Pause and max-open are judged as of entry_ms,
-    so a replayed past event sees the ledger as it stood then."""
     if ctx.kill:
         return "kill_switch"
     if ctx.max_entry_lag_ms is not None and ctx.now_ms - entry_ms > ctx.max_entry_lag_ms:
         return "entry_window_missed"
-    done = sorted((r for r in ctx.store.rows(DONE) if r["exit_ms"] <= entry_ms), key=lambda r: r["exit_ms"])
-    paused = core.pause_reason([r["net_pct"] for r in done], ctx.limits)
+    as_of = ctx.now_ms if ctx.entry_executor == "binance" else entry_ms
+    done = sorted((r for r in ctx.store.rows(DONE) if r["exit_ms"] <= as_of), key=lambda r: r["exit_ms"])
+    paused = ledger_pause(done, as_of, ctx.limits)
     if paused:
         return paused
     open_then = [r for r in ctx.store.rows(("open",) + DONE)
-                 if r["id"] != t["id"] and r["entry_ms"] <= entry_ms and (r["exit_ms"] is None or r["exit_ms"] > entry_ms)]
+                 if r["id"] != t["id"] and r["entry_ms"] <= as_of and (r["exit_ms"] is None or r["exit_ms"] > as_of)]
     if any(r["symbol"] == t["symbol"] for r in open_then):
         return "duplicate_symbol"
     if len(open_then) >= ctx.limits.max_open:
@@ -392,7 +396,7 @@ def report(store: Store, executor: str | None = None, limits: core.Limits = core
     return {
         "summary": core.summarize(nets),
         "gates": [g.__dict__ for g in core.gates(nets, limits)],
-        "paused": core.pause_reason(nets, limits),
+        "paused": ledger_pause(done, time.time_ns() // 1_000_000, limits),
         "counts": counts,
         "trades": done,
         "open": store.rows(("open",)),

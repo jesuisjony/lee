@@ -85,17 +85,19 @@ Keep `watch` alive with any process supervisor (a systemd user unit with `Restar
 | `LISTINGS_RELISTING_LOOKBACK_MIN` | Strategy holding window | Minutes to look back for the matching `_OLD` ticker |
 | `LISTINGS_KILL` | unset | `1` stops new entries. Open positions keep being managed |
 | `LISTINGS_USER_AGENT` | `listings-bot` | User-Agent on every request |
-| `LISTINGS_WHALE_LIVE_COMMAND` | unset | Separate local Whale MCP launcher for the Binance executor |
+| `BINANCE_FUTURES_API_KEY`, `BINANCE_FUTURES_API_SECRET` | unset | Credentials for direct signed Binance futures requests |
 | `BINANCE_FUTURES_BASE_URL` | Binance futures testnet | Live executor base URL |
-| `LISTINGS_LIVE` | unset | Required alongside the separate live command for the Binance executor |
+| `LISTINGS_LIVE` | unset | Must be `true` for the Binance executor, including testnet |
 | `LISTINGS_MAX_ENTRY_LAG_MIN` | `10` | Live only: skip entries this many minutes after the entry minute |
 | `LISTINGS_HARD_MAX_USD_PER_TRADE` | placeholder | Ceiling for the per-trade notional, and the paper trade size |
 | `LISTINGS_HARD_MAX_USD_TOTAL` | placeholder | Ceiling for the open notional across the whole futures account |
-| `LISTINGS_MAX_USD_PER_TRADE` | the hard ceiling | Live per-trade notional. Can be lowered, never above the ceiling |
-| `LISTINGS_MAX_USD_TOTAL` | the hard ceiling | Live total open notional. Can be lowered, never above the ceiling |
+| `LISTINGS_MAX_USD_PER_TRADE` | placeholder | Live per-trade notional. Can be lowered, never above the ceiling |
+| `LISTINGS_MAX_USD_TOTAL` | placeholder | Live total open notional. Can be lowered, never above the ceiling |
 | `LISTINGS_MAX_OPEN` | placeholder | Maximum positions open at an entry minute |
 | `LISTINGS_PAUSE_LOSS_STREAK` | placeholder | Consecutive losing trades that pause new entries |
 | `LISTINGS_PAUSE_DRAWDOWN_PTS` | placeholder | Cumulative net points lost that pause new entries |
+| `LISTINGS_PAUSE_DAILY_LOSS_USD` | placeholder | Realized net loss in quote currency since ART midnight |
+| `LISTINGS_PAUSE_WEEKLY_LOSS_USD` | placeholder | Realized net loss in quote currency since Monday midnight ART |
 | `LISTINGS_GATE_MIN_N` | unset | Go-live gate: minimum finished trades |
 | `LISTINGS_GATE_MEDIAN_NET_PCT` | unset | Go-live gate: minimum median net return, in percent |
 | `LISTINGS_GATE_WIN_RATE_PCT` | unset | Go-live gate: minimum share of winning trades, in percent |
@@ -120,35 +122,19 @@ Keep a separate Lee paper ledger for each candidate. Record the expected entry I
 
 Lee checks for completed paper entries on each day of the week. Review missing days, unresolved or invalid entries in `gaps`, repeated IDs, and duplicate symbol and entry-time pairs. Unset performance gates fail. A true `can_request_approval` means you can ask Jhonny for a separate review. The report sends no request and places no orders.
 
-## Approval for a live test
+## Entry pauses
 
-A qualifying paper run lets Jhonny review a test. It never authorizes a write. Paper and the local MockFapi simulator need no approval. The Binance executor requires approval even on testnet.
+Paper and Binance use the same ledger. Each closed or stopped trade contributes its quantity times entry price times net percent divided by 100. The exit time determines the day and week in `America/Argentina/Buenos_Aires`. Gains offset losses until the running net loss reaches a limit. Later gains do not clear a pause. The daily pause ends at the next local midnight and the weekly pause ends at the next Monday midnight. Other pauses still apply. Open positions keep their stops and exits.
 
-Lee calls Whale’s `binance_perp` tool through a separate local stdio launcher. Lee passes a temporary home directory, the search path and the approved venue URL as `BINANCE_FUTURES_API_URL`. Use absolute paths. The launcher must preserve the approved URL and isolate exchange authentication inside Whale. Lee never supplies exchange credentials or enables broadcast. Whale owns exchange timestamps. Lee schedules entries using the host clock.
-
-Lee compares `LISTINGS_RUN_ID` and `LISTINGS_TEST_ID` with the reviewed identifiers in `LISTINGS_APPROVAL`. This JSON object has exactly these fields.
-
-| Field | Required value |
-|---|---|
-| `strategy` | `lee` |
-| `run_id`, `test_id` | Reviewed run and unique test identifiers |
-| `base_url` | Executor base URL without a trailing slash |
-| `expires_at` | Expiry in Unix seconds as an integer |
-| `actions` | Distinct triples of `POST`, `/binance_perp/<action>` and Python `json.dumps(params, sort_keys=True)` excluding action and mode |
-
-Lee verifies `LISTINGS_APPROVAL_SIGNATURE` as the lowercase hex HMAC-SHA256 of the exact UTF-8 JSON using `LISTINGS_APPROVAL_SECRET`. Only Jhonny’s signing process and the trusted verifier should have that secret. Anyone with it can issue approvals.
-
-All Lee processes must share the same persistent SQLite file at the absolute path in `LISTINGS_APPROVAL_DB`. Replacing it loses replay protection. Lee claims the test before its first matching write. Only that executor can send the remaining approved actions, each once before expiry. A failed send still consumes the action. A restart requires a fresh test and approval.
-
-Scope includes setup, entry, protection, cancellation and exit. If a fill changes the stop parameters, Lee refuses an unmatched stop. Expiry can also block exits. Keep live trading off until recovery is covered.
+Paper can run with either calendar limit unset. Binance requires positive finite values for both calendar limits, both existing pauses, maximum open positions, both hard ceilings and both notional caps. The streak and position counts must be integers.
 
 ## Safety model
 
 1. **Paper is the default.** `watch`, `tick` and `flatten-all` use the configured paper executor unless you pass `--executor binance`.
-2. **Live trading requires Jhonny’s approval for each test.** Testnet is the default. The Binance executor requires `LISTINGS_LIVE=true` and its own launcher. Caps can only go down from the hard ceilings.
+2. **Binance is opt-in.** Testnet is the default venue. With `LISTINGS_LIVE=true` and valid configuration, Lee signs requests directly and runs unattended. No per-trade approval gates entries, stops, exits or flattening. Caps can only go down from the hard ceilings.
 3. **Caps.** Every entry is sized at or below the per-trade cap from the mark price, floored to the lot step. The prepare step sums `|notional|` over all account positions plus the new order and refuses anything over the total cap. A symbol that already has a position and an account in hedge mode are refused.
-4. **Order recovery.** Client IDs derive from the event ID. An uncertain entry stays unresolved until Whale confirms it. Lee cancels any outstanding remainder and protects the actual exposure.
-5. **Exchange-side stop.** Placed after a confirmed fill. On exchange failure Lee attempts a reduce-only close. Both writes require approval in live mode.
+4. **Order recovery.** Client IDs derive from the event ID. An uncertain entry stays unresolved until Binance confirms it. Lee cancels any outstanding remainder and protects the actual exposure.
+5. **Exchange-side stop.** Placed after a confirmed fill. On exchange failure Lee attempts a reduce-only close.
 6. **Kill switch.** `LISTINGS_KILL=1` or a `KILL` file in the state dir skips new entries.
 7. **No secrets in output or in the repo.** Errors carry the path, HTTP status and Binance code, never the query string, key or secret.
 

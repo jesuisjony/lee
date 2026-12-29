@@ -194,6 +194,57 @@ class Skips(unittest.TestCase):
         self.assertEqual((h.row()["state"], h.row()["reason"]), ("skipped", "paused_loss_streak"))
 
 
+class RealizedLoss(unittest.TestCase):
+    def record(self, h, name, exit_ms, net, state="closed"):
+        engine.ingest(h.store, upbit_event(name, name, exit_ms - DAY), T0)
+        h.store.update(name, exit_ms, state=state, executor="paper", entry_ms=exit_ms - DAY,
+                       exit_ms=exit_ms, qty=2, entry_px=TEST_USD, net_pct=net)
+
+    def test_art_rollover_after_recovery(self):
+        saturday = T0 + 19 * HOUR
+        monday = saturday + 2 * DAY
+        for period, reset in (("daily", saturday), ("weekly", monday)):
+            with self.subTest(period=period):
+                h = Harness(self, PublicApi())
+                limits = core.Limits.from_env({f"LISTINGS_PAUSE_{period.upper()}_LOSS_USD": str(TEST_USD * 2 / 100)})
+                ctx = engine.Ctx(h.store, h.market, {}, "paper", reset, limits=limits)
+                trade = upbit_event()
+                self.record(h, "gain", T0, 1)
+                self.record(h, "loss", T0 + MIN, -1)
+                self.assertIsNone(engine.entry_block(ctx, trade, T0 + MIN))
+                self.record(h, "stop", T0 + 2 * MIN, -1, "stopped")
+                self.record(h, "recovery", T0 + 3 * MIN, 1)
+                self.assertEqual(engine.entry_block(ctx, trade, reset - 1), f"paused_{period}_loss")
+                self.assertIsNone(engine.entry_block(ctx, trade, reset))
+
+    def test_live_checks_losses_since_scheduled_entry(self):
+        h = Harness(self, PublicApi())
+        self.record(h, "loss", T0 + MIN, -1)
+        limits = core.Limits(pause_daily_loss_usd=TEST_USD * 2 / 100)
+        ctx = engine.Ctx(h.store, h.market, {}, "binance", T0 + MIN, limits=limits)
+        self.assertEqual(engine.entry_block(ctx, upbit_event(), T0), "paused_daily_loss")
+
+    def test_paper_pauses_block_only_new_entries(self):
+        for period, stop in (("daily", True), ("weekly", False)):
+            with self.subTest(period=period):
+                api = PublicApi(perps={"XUSDT": "TRADING", "YUSDT": "TRADING"}, korean_trades=[T0])
+                h = Harness(self, api)
+                limits = core.Limits.from_env({f"LISTINGS_PAUSE_{period.upper()}_LOSS_USD": str(TEST_USD * 2 / 100)})
+                engine.ingest(h.store, upbit_event(), T0)
+                h.tick(T0 + HOUR, limits=limits)
+                self.assertEqual(h.row()["state"], "open")
+                self.record(h, "loss", T0 + HOUR, -1)
+                api.korean_trades = [T0 + HOUR]
+                engine.ingest(h.store, upbit_event("2", "Y", T0 + HOUR), T0 + HOUR)
+                h.tick(T0 + 2 * HOUR, limits=limits)
+                self.assertEqual((h.row("2")["state"], h.row("2")["reason"]), ("skipped", f"paused_{period}_loss"))
+                self.assertEqual(h.row()["state"], "open")
+                if stop:
+                    api.price = lambda t: (100, 125 if t == T0 + 2 * HOUR else 100, 100, 100)
+                h.tick(T0 + (3 * HOUR if stop else DAY + HOUR), limits=limits)
+                self.assertEqual(h.row()["exit_reason"], "stop" if stop else "time")
+
+
 class Cli(unittest.TestCase):
     def run_cli(self, *argv, env):
         out, err = io.StringIO(), io.StringIO()
@@ -213,11 +264,18 @@ class Cli(unittest.TestCase):
             self.assertIn("FAIL  n", out)
             self.assertTrue(os.path.exists(Path(d) / "listings.sqlite3"))
 
-    def test_binance_executor_without_whale_command_fails_clearly(self):
+    def test_paper_starts_without_live_risk_settings(self):
         with tempfile.TemporaryDirectory() as d:
-            code, _, err = self.run_cli("tick", "--executor", "binance", env={"LISTINGS_STATE_DIR": d})
-        self.assertEqual(code, 1)
-        self.assertIn("LISTINGS_WHALE_LIVE_COMMAND", err)
+            code, out, err = self.run_cli("tick", env={"LISTINGS_STATE_DIR": d})
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["executor"], "paper")
+
+    def test_binance_executor_requires_live_flag_and_keys(self):
+        for env, missing in (({}, "LISTINGS_LIVE=true"), ({"LISTINGS_LIVE": "true"}, "BINANCE_FUTURES_API_KEY")):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as d:
+                code, _, err = self.run_cli("tick", "--executor", "binance", env={**env, "LISTINGS_STATE_DIR": d})
+                self.assertEqual(code, 1)
+                self.assertIn(missing, err)
 
     def test_binance_executor_refuses_mainnet_without_live_flag(self):
         env = {"BINANCE_FUTURES_BASE_URL": "https://fapi.binance.com"}

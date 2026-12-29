@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -17,7 +18,7 @@ from .executors import BinanceError
 
 SYM = "BTWUSDT"
 FILL_MS = 1_800_000_002_000
-EXCHANGE_INFO = {"symbols": [{"symbol": SYM, "filters": [
+EXCHANGE_INFO = {"symbols": [{"symbol": SYM, "status": "TRADING", "contractType": "PERPETUAL", "filters": [
     {"filterType": "PRICE_FILTER", "tickSize": "0.0001", "minPrice": "0.0001", "maxPrice": "1000"},
     {"filterType": "LOT_SIZE", "stepSize": "1", "minQty": "1", "maxQty": "10000000"},
     {"filterType": "MARKET_LOT_SIZE", "stepSize": "1", "minQty": "1", "maxQty": "500000"},
@@ -173,7 +174,13 @@ class MockFapi:
 def env_for(url: str) -> dict:
     if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", url):
         raise ValueError("mock env is for a loopback MockFapi only")
-    return {"LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+    caps = {"LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+    return dict(caps, BINANCE_FUTURES_BASE_URL=url, BINANCE_FUTURES_API_KEY=secrets.token_hex(),
+                BINANCE_FUTURES_API_SECRET=secrets.token_hex(), LISTINGS_LIVE="true",
+                LISTINGS_MAX_USD_PER_TRADE=caps["LISTINGS_HARD_MAX_USD_PER_TRADE"],
+                LISTINGS_MAX_USD_TOTAL=caps["LISTINGS_HARD_MAX_USD_TOTAL"],
+                LISTINGS_MAX_OPEN="2", LISTINGS_PAUSE_LOSS_STREAK="1", LISTINGS_PAUSE_DRAWDOWN_PTS="1",
+                LISTINGS_PAUSE_DAILY_LOSS_USD="1", LISTINGS_PAUSE_WEEKLY_LOSS_USD="1")
 
 
 class MockWhale:

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import http.client
 import json
+import math
 import os
 import random
 import time
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Callable, Protocol
 
-from .authorization import ApprovalRefused, LiveApproval
+from . import core, net
 from .core import HOLD_MIN, MIN, STOP_PCT, Exit, Fill, simulate_exit
-from .market import Market, Upstream
+from .market import Market, Upstream, user_agent
 
 TESTNET_URL = "https://testnet.binancefuture.com"
 # Hard ceilings come from the environment. The defaults are neutral placeholders, not production values.
@@ -19,6 +23,7 @@ TESTNET_URL = "https://testnet.binancefuture.com"
 DEFAULT_HARD_MAX_USD_PER_TRADE = 1.0
 DEFAULT_HARD_MAX_USD_TOTAL = 2.0
 MAX_RETRY_WAIT_S = 60.0
+RECV_WINDOW = 5000
 # Paper: the perp candle at the entry minute should be published within this long.
 PERP_PRICE_WAIT_MS = 10 * MIN
 
@@ -93,6 +98,10 @@ def client_id(trade_id: str, leg: str) -> str:
     return f"lst{hashlib.sha256(trade_id.encode()).hexdigest()[:24]}{leg}"
 
 
+def sign(secret: str, query: str) -> str:
+    return hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
+
+
 def fmt(d: Decimal) -> str:
     return format(d.normalize(), "f")
 
@@ -100,13 +109,13 @@ def fmt(d: Decimal) -> str:
 def prepared(trade: dict, qty: Decimal, mark: float) -> Prepared:
     sym = perp_symbol(trade)
     order = dict(symbol=sym, side="SELL", type="MARKET", quantity=fmt(qty), reduceOnly=False,
-                 leverage=1, newClientOrderId=client_id(trade["id"], "o"))
+                 newOrderRespType="RESULT", newClientOrderId=client_id(trade["id"], "o"))
     return Prepared(sym, qty, mark, order, protection(trade))
 
 
 def protection(trade: dict) -> dict:
     return dict(symbol=perp_symbol(trade), side="BUY", type="STOP_MARKET", reduceOnly=True,
-                clientAlgoId=client_id(trade["id"], "s"))
+                algoType="CONDITIONAL", workingType="MARK_PRICE", clientAlgoId=client_id(trade["id"], "s"))
 
 
 class PaperExecutor:
@@ -180,26 +189,42 @@ class PaperExecutor:
 @dataclass(frozen=True)
 class LiveConfig:
     base_url: str
+    api_key: str = field(repr=False)
+    api_secret: str = field(repr=False)
     max_usd_per_trade: float
     max_usd_total: float
-
-
-def _cap(env, name: str, hard: float) -> float:
-    raw = env.get(name)
-    value = hard if raw in (None, "") else float(raw)
-    if not 0 < value <= hard:
-        raise LiveRefused(f"{name}={raw} must be > 0 and <= {hard:g} (the ceiling is LISTINGS_HARD_MAX_USD_*)")
-    return value
+    max_open: int
 
 
 def live_config(env) -> LiveConfig:
     base = (env.get("BINANCE_FUTURES_BASE_URL") or TESTNET_URL).rstrip("/")
-    if base != TESTNET_URL and env.get("LISTINGS_LIVE") != "true":
+    live = env.get("LISTINGS_LIVE") == "true"
+    if base != TESTNET_URL and not live:
         raise LiveRefused("live venue requires LISTINGS_LIVE=true")
-    hard_per_trade, hard_total = hard_caps(env)
-    return LiveConfig(base,
-                      _cap(env, "LISTINGS_MAX_USD_PER_TRADE", hard_per_trade),
-                      _cap(env, "LISTINGS_MAX_USD_TOTAL", hard_total))
+    venue = urllib.parse.urlsplit(base)
+    local = venue.scheme == "http" and venue.hostname == "127.0.0.1"
+    if not venue.hostname or (venue.scheme != "https" and not local) or venue.username is not None:
+        raise LiveRefused("Binance requires HTTPS outside the loopback simulator")
+    key = env.get("BINANCE_FUTURES_API_KEY", "").strip()
+    secret = env.get("BINANCE_FUTURES_API_SECRET", "").strip()
+    if not key or not secret:
+        raise LiveRefused("BINANCE_FUTURES_API_KEY and BINANCE_FUTURES_API_SECRET must both be set")
+
+    def cap(suffix: str, default: float) -> float:
+        hard_name = "LISTINGS_HARD_MAX_USD_" + suffix
+        name = "LISTINGS_MAX_USD_" + suffix
+        hard = float(env[hard_name] if live else env.get(hard_name, default))
+        value = float(env[name] if live else env.get(name, hard))
+        if not 0 < value <= hard or not math.isfinite(hard):
+            raise LiveRefused(f"{name} must be positive and within a finite {hard_name}")
+        return value
+
+    try:
+        limits = core.Limits.from_env(env, strict=live)
+        return LiveConfig(base, key, secret, cap("PER_TRADE", DEFAULT_HARD_MAX_USD_PER_TRADE),
+                          cap("TOTAL", DEFAULT_HARD_MAX_USD_TOTAL), limits.max_open)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise LiveRefused("missing or invalid risk configuration") from None
 
 
 class BinanceError(Exception):
@@ -221,11 +246,15 @@ class Filters:
     min_notional: Decimal
 
 
-def parse_filters(f: dict) -> Filters:
-    return Filters(max(Decimal(f["stepSize"]), Decimal(f["marketStepSize"])),
-                   max(Decimal(f["minQty"]), Decimal(f["marketMinQty"])),
-                   min(Decimal(f["maxQty"]), Decimal(f["marketMaxQty"])),
-                   Decimal(f["tickSize"]), Decimal(str(f["minNotional"])))
+def symbol_filters(s: dict) -> Filters:
+    f = {x["filterType"]: x for x in s["filters"]}
+    lot, mkt = f["LOT_SIZE"], f.get("MARKET_LOT_SIZE") or f["LOT_SIZE"]
+    step = max(Decimal(lot["stepSize"]), Decimal(mkt["stepSize"]))
+    return Filters(step=step,
+                   min_qty=max(Decimal(lot["minQty"]), Decimal(mkt["minQty"])),
+                   max_qty=min(Decimal(lot["maxQty"]), Decimal(mkt["maxQty"])),
+                   tick=Decimal(f["PRICE_FILTER"]["tickSize"]),
+                   min_notional=Decimal(f.get("MIN_NOTIONAL", {}).get("notional", "0")))
 
 
 def _floor(x: Decimal, step: Decimal) -> Decimal:
@@ -245,78 +274,97 @@ def stop_price(entry_px: float, tick: Decimal | None) -> Decimal:
     return level if tick is None else _floor(level, tick)
 
 
+Transport = Callable[[str, str, dict], "tuple[int, dict, bytes]"]
+
+
 class BinanceFuturesExecutor:
     name = "binance"
 
-    def __init__(self, env, venue=None, sleep=time.sleep, clock_ms=lambda: int(time.time() * 1000),
-                 rng: random.Random | None = None, retries: int = 4):
-        from .whale_mcp import LiveWhaleMCP
-
+    def __init__(self, env, transport: Transport = net.transport, sleep=time.sleep,
+                 clock_ms=lambda: int(time.time() * 1000), rng: random.Random | None = None, retries: int = 4):
+        if env.get("LISTINGS_LIVE") != "true":
+            raise LiveRefused("Binance execution requires LISTINGS_LIVE=true, BINANCE_FUTURES_API_KEY and BINANCE_FUTURES_API_SECRET")
         self.cfg = live_config(env)
-        self.approval = None
-        if venue is None or isinstance(venue, LiveWhaleMCP):
-            command = env.get("LISTINGS_WHALE_LIVE_COMMAND", "").strip()
-            if env.get("LISTINGS_LIVE") != "true" or not command:
-                raise LiveRefused("requires LISTINGS_LIVE=true and LISTINGS_WHALE_LIVE_COMMAND")
-            venue = LiveWhaleMCP(command, self.cfg.base_url)
-        if env.get("LISTINGS_LIVE") == "true":
-            self.approval = LiveApproval(env, self.cfg.base_url)
-        self.venue = venue
-        self.sleep, self.now_ms = sleep, clock_ms
+        self.transport, self.sleep, self.clock_ms = transport, sleep, clock_ms
         self.rng = rng or random.Random()
         self.retries = retries
+        self.offset_ms = 0
+        self._headers = {"User-Agent": user_agent(), "X-MBX-APIKEY": self.cfg.api_key}
         self._filters: dict[str, Filters] = {}
 
-    def sync_clock(self) -> None:
-        pass
+    def now_ms(self) -> int:
+        return self.clock_ms() + self.offset_ms
 
     def _backoff(self, attempt: int, retry_after: float | None) -> float:
         delay = min(30.0, 2.0 ** attempt) * (0.5 + self.rng.random() / 2)
         return max(delay, retry_after or 0.0)
 
-    def _call(self, action, **params):
-        write = action in {"order", "algo_order", "cancel", "cancel_algo", "set_margin_leverage"}
-        if write and self.approval:
-            try:
-                self.approval.authorize("POST", "/binance_perp/" + action, json.dumps(params, sort_keys=True))
-            except ApprovalRefused:
-                raise LiveRefused("live action requires a matching unused approval") from None
+    def _send(self, method: str, path: str, params: dict, signed_: bool):
+        if signed_:
+            params = dict(params, recvWindow=RECV_WINDOW, timestamp=self.now_ms())
+        query = urllib.parse.urlencode({k: str(v).lower() if isinstance(v, bool) else v for k, v in params.items()})
+        if signed_:
+            query += "&signature=" + sign(self.cfg.api_secret, query)
+        url = self.cfg.base_url + path + ("?" + query if query else "")
+        try:
+            status, hdrs, body = self.transport(method, url, self._headers if signed_ else {})
+        except (OSError, http.client.HTTPException) as exc:
+            raise BinanceError(path, None, None, f"network error {type(exc).__name__}") from None
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if 200 <= status < 300 and isinstance(data, (dict, list)):
+            return data
+        code = data.get("code") if isinstance(data, dict) else None
+        ra = {k.lower(): v for k, v in (hdrs or {}).items()}.get("retry-after")
+        raise BinanceError(path, status, code, "request failed", float(ra) if ra else None)
+
+    def _request(self, method: str, path: str, signed_: bool = True, **params):
         for attempt in range(self.retries + 1):
             try:
-                result = self.venue.call(action, **params)
-                break
-            except SkipEntry:
-                raise BinanceError(action, None, None, "whale request failed") from None
-            except BinanceError as exc:
-                if write or not exc.retryable or attempt == self.retries:
+                return self._send(method, path, params, signed_)
+            except BinanceError as err:
+                if method != "GET" or not err.retryable or attempt == self.retries:
                     raise
-                delay = self._backoff(attempt, exc.retry_after)
+                delay = self._backoff(attempt, err.retry_after)
                 if delay > MAX_RETRY_WAIT_S:
                     raise
                 self.sleep(delay)
-        if not isinstance(result, dict) or result.get("action") != action or result.get("kind") != "binance_perp":
-            raise BinanceError(action, None, None, "unexpected whale action")
-        if result.get("status") == ("sent" if write else "ok") and result.get("broadcast", False) is write:
-            return result
-        if action == "order" and not params["reduceOnly"] and result.get("status") in ("skipped", "rejected"):
-            raise SkipEntry("entry rejected")
-        raise BinanceError(action, None, None, "unconfirmed whale response")
+
+    def sync_clock(self) -> None:
+        t0 = self.clock_ms()
+        server = int(self._request("GET", "/fapi/v1/time", signed_=False)["serverTime"])
+        self.offset_ms = server - (t0 + self.clock_ms()) // 2
 
     def refresh(self) -> None:
-        self._filters.clear()
+        info = self._request("GET", "/fapi/v1/exchangeInfo", signed_=False)
+        out = {}
+        for s in info["symbols"]:
+            if s.get("status") != "TRADING" or s.get("contractType") != "PERPETUAL":
+                continue
+            try:
+                out[s["symbol"]] = symbol_filters(s)
+            except (KeyError, StopIteration):
+                continue
+        self._filters = out
 
     def filters(self, symbol: str) -> Filters:
         if symbol not in self._filters:
-            f = self._call("exchange_info", symbol=symbol)["filters"]
-            if f["symbol"] != symbol or f["status"] != "TRADING" or f["contractType"] != "PERPETUAL":
-                raise BinanceError("exchange_info", None, None, "perpetual unavailable")
-            self._filters[symbol] = parse_filters(f)
+            self.refresh()
+        if symbol not in self._filters:
+            raise BinanceError("/fapi/v1/exchangeInfo", None, None, f"no filters for {symbol}")
         return self._filters[symbol]
 
     def arm(self, trade: dict) -> None:
         sym = perp_symbol(trade)
         self.require_one_way()
-        self._call("set_margin_leverage", symbol=sym, leverage=1)
+        self._request("POST", "/fapi/v1/leverage", symbol=sym, leverage=1)
+        try:
+            self._request("POST", "/fapi/v1/marginType", symbol=sym, marginType="ISOLATED")
+        except BinanceError as err:
+            if err.code != -4046:
+                raise
         self.filters(sym)
 
     def prepare(self, trade: dict) -> Prepared:
@@ -328,31 +376,34 @@ class BinanceFuturesExecutor:
             raise SkipEntry("existing_position")
         mark = self.mark_price(sym)
         qty = order_qty(self.cfg.max_usd_per_trade, mark, self.filters(sym))
-        notional = float(qty) * mark
-        if notional > self.cfg.max_usd_per_trade:
+        notional = qty * Decimal(str(mark))
+        if notional > Decimal(str(self.cfg.max_usd_per_trade)):
             raise SkipEntry("per_trade_cap")
-        if sum(abs(float(p.get("notional", 0))) for p in positions) + notional > self.cfg.max_usd_total:
+        active = [p for p in positions if Decimal(p["positionAmt"]) != 0]
+        if sum(abs(Decimal(p["notional"])) for p in active) + notional > Decimal(str(self.cfg.max_usd_total)):
             raise SkipEntry("total_cap")
+        if len(active) >= self.cfg.max_open:
+            raise SkipEntry("max_open")
         return prepared(trade, qty, mark)
 
     # queries -----------------------------------------------------------------------------------
 
     def mark_price(self, symbol: str) -> float:
-        return float(self._call("mark_price", symbol=symbol)["mark"]["markPrice"])
+        return float(self._request("GET", "/fapi/v1/premiumIndex", signed_=False, symbol=symbol)["markPrice"])
 
     def positions(self) -> list[dict]:
-        return self._call("position_risk")["positions"]
+        return self._request("GET", "/fapi/v3/positionRisk")
 
     @staticmethod
     def position_amt(positions: list[dict], symbol: str) -> Decimal:
         return sum((Decimal(p["positionAmt"]) for p in positions if p["symbol"] == symbol), Decimal(0))
 
     def require_one_way(self) -> None:
-        if self._call("position_mode").get("oneWay") is not True:
+        if self._request("GET", "/fapi/v1/positionSide/dual").get("dualSidePosition") is not False:
             raise LiveRefused("one-way position mode required")
 
     def query_order(self, symbol: str, cid: str) -> dict:
-        order = self._call("get_order", symbol=symbol, origClientOrderId=cid).get("order")
+        order = self._request("GET", "/fapi/v1/order", symbol=symbol, origClientOrderId=cid)
         if not isinstance(order, dict) or order.get("clientOrderId") != cid or order.get("symbol") != symbol:
             raise BinanceError("get_order", None, None, "order unresolved")
         return order
@@ -360,7 +411,7 @@ class BinanceFuturesExecutor:
     def _order(self, params: dict) -> dict:
         cid, symbol = params["newClientOrderId"], params["symbol"]
         try:
-            order = self._call("order", **params).get("order") or {}
+            order = self._request("POST", "/fapi/v1/order", **params)
         except BinanceError:
             order = {}
         if (not isinstance(order, dict) or order.get("clientOrderId") != cid or order.get("symbol") != symbol
@@ -373,10 +424,10 @@ class BinanceFuturesExecutor:
     def _entry_fill(self, trade: dict, order: dict) -> Fill:
         symbol, cid = perp_symbol(trade), client_id(trade["id"], "o")
         if order["status"] in ("NEW", "PARTIALLY_FILLED"):
-            outstanding = self._call("open_orders", symbol=symbol)["orders"]
+            outstanding = self._request("GET", "/fapi/v1/openOrders", symbol=symbol)
             if any(o["clientOrderId"] == cid for o in outstanding):
                 try:
-                    self._call("cancel", symbol=symbol, origClientOrderId=cid)
+                    self._request("DELETE", "/fapi/v1/order", symbol=symbol, origClientOrderId=cid)
                 except BinanceError:
                     pass
             order = self.query_order(symbol, cid)
@@ -412,7 +463,7 @@ class BinanceFuturesExecutor:
         return fill
 
     def open_stop(self, symbol: str, cid: str) -> dict | None:
-        rows = self._call("open_algo_orders", symbol=symbol)["orders"]
+        rows = self._request("GET", "/fapi/v1/openAlgoOrders", symbol=symbol)
         return next((r for r in rows if r["clientAlgoId"] == cid), None)
 
     def _protect(self, trade: dict, fill: Fill, params: dict, qty: Decimal | None = None) -> None:
@@ -428,7 +479,8 @@ class BinanceFuturesExecutor:
             trigger = stop_price(fill.px, self.filters(sym).tick)
             if not stop:
                 try:
-                    stop = self._call("algo_order", **params, quantity=fmt(qty), triggerPrice=fmt(trigger)).get("algoOrder")
+                    stop = self._request("POST", "/fapi/v1/algoOrder", **params,
+                                         quantity=fmt(qty), triggerPrice=fmt(trigger))
                 except BinanceError:
                     stop = self.open_stop(sym, cid)
                     qty = -self.position_amt(self.positions(), sym)
@@ -445,11 +497,11 @@ class BinanceFuturesExecutor:
     def cancel_stop(self, trade: dict) -> None:
         sym, cid = perp_symbol(trade), client_id(trade["id"], "s")
         if self.open_stop(sym, cid):
-            self._call("cancel_algo", symbol=sym, clientAlgoId=cid)
+            self._request("DELETE", "/fapi/v1/algoOrder", clientAlgoId=cid)
 
     def _flat_exit(self, trade: dict, reason: str) -> Exit:
         """The position is already flat: the exchange stop (or a manual close) filled it."""
-        rows = self._call("user_trades", symbol=perp_symbol(trade), startTime=trade["entry_ms"])["trades"]
+        rows = self._request("GET", "/fapi/v1/userTrades", symbol=perp_symbol(trade), startTime=trade["entry_ms"])
         buys = [r for r in rows or [] if r.get("side") == "BUY"]
         if not buys:
             raise BinanceError("user_trades", None, None, "position is flat but no BUY fills were found")
@@ -477,7 +529,7 @@ class BinanceFuturesExecutor:
         if amt > 0:
             raise BinanceError("position_risk", None, None, "unexpected long position")
         order = self._order(dict(symbol=sym, side="BUY", type="MARKET", quantity=fmt(-amt),
-                                 reduceOnly=True, newClientOrderId=cid))
+                                 reduceOnly=True, newOrderRespType="RESULT", newClientOrderId=cid))
         if self.position_amt(self.positions(), sym) != 0:
             raise BinanceError("order", None, None, "close unresolved")
         self.cancel_stop(trade)

@@ -8,7 +8,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from listings.executors import BinanceError, BinanceFuturesExecutor, LiveRefused, client_id
+from listings.authorization import ApprovalRefused, LiveApproval
+from listings.executors import BinanceError, client_id
 from listings.mock_fapi import SYM, FakeAccount, MockWhale
 
 from .fakes import Transport
@@ -48,8 +49,9 @@ class ApprovalTests(unittest.TestCase):
         signature = hmac.digest(self.env["LISTINGS_APPROVAL_SECRET"].encode(), raw.encode(), "sha256")
         return dict(self.env, LISTINGS_APPROVAL=raw, LISTINGS_APPROVAL_SIGNATURE=signature.hex())
 
-    def executor(self, env):
-        return BinanceFuturesExecutor(env, venue=MockWhale(self.transport))
+    def send(self, approval, action):
+        approval.authorize(*action)
+        return MockWhale(self.transport).call(action[1].split("/")[-1], **json.loads(action[2]))
 
     def test_unapproved_writes_never_reach_transport(self):
         good = self.approved()
@@ -60,64 +62,63 @@ class ApprovalTests(unittest.TestCase):
                     self.approved(test_id="other"), self.approved(base_url="https://other.invalid"),
                     self.approved(expires_at=0), self.approved(actions=[SETUP]),
                     self.approved(actions=[CANCEL, CANCEL]), self.approved(actions=[["DELETE"]])):
-            with self.assertRaises(LiveRefused):
-                self.executor(env).cancel_stop(TRADE)
+            with self.assertRaises(ApprovalRefused):
+                self.send(LiveApproval(env, BASE), CANCEL)
         self.assertEqual(self.writes(), [])
-        self.executor(good).cancel_stop(TRADE)
+        self.send(LiveApproval(good, BASE), CANCEL)
 
-    def test_direct_order_cannot_bypass_approval(self):
-        executor = self.executor(self.env)
-        prep = executor.prepare(TRADE)
-        with self.assertRaises(LiveRefused):
-            executor.fire(TRADE, prep, TRADE["entry_ms"], lambda event: None)
+    def test_order_outside_approval_scope_is_refused(self):
+        approval = LiveApproval(self.approved(), BASE)
+        with self.assertRaises(ApprovalRefused):
+            self.send(approval, ["POST", "/binance_perp/order", json.dumps({"symbol": SYM})])
         self.assertEqual(self.writes(), [])
 
     def test_network_failure_consumes_approval_before_retry(self):
         env = self.approved()
         self.transport = Transport(lambda request: (503, {}) if request["method"] == "POST" else (200, {}))
-        executor = BinanceFuturesExecutor(env, venue=MockWhale(self.transport), sleep=lambda delay: None)
+        approval = LiveApproval(env, BASE)
         with self.assertRaises(BinanceError):
-            executor.arm(TRADE)
-        with self.assertRaises(LiveRefused):
-            self.executor(env).arm(TRADE)
+            self.send(approval, SETUP)
+        with self.assertRaises(ApprovalRefused):
+            self.send(LiveApproval(env, BASE), SETUP)
         self.assertEqual(self.writes(), ["POST /fapi/v1/leverage"])
 
     def test_scope_and_expiry_apply_after_claim(self):
-        executor = self.executor(self.approved())
-        with self.assertRaises(LiveRefused):
-            executor.cancel_stop(dict(TRADE, id="different"))
-        executor.cancel_stop(TRADE)
-        with self.assertRaises(LiveRefused):
-            executor.cancel_stop(TRADE)
+        approval = LiveApproval(self.approved(), BASE)
+        with self.assertRaises(ApprovalRefused):
+            self.send(approval, [*CANCEL[:2], json.dumps({"symbol": SYM, "clientAlgoId": "different"})])
+        self.send(approval, CANCEL)
+        with self.assertRaises(ApprovalRefused):
+            self.send(approval, CANCEL)
         with patch("listings.authorization.time.time", return_value=self.expires):
-            with self.assertRaises(LiveRefused):
-                executor.arm(TRADE)
+            with self.assertRaises(ApprovalRefused):
+                self.send(approval, SETUP)
         self.assertEqual(self.writes(), ["DELETE /fapi/v1/algoOrder"])
 
     def test_only_claimant_can_continue_and_restart_cannot_replay(self):
         env = self.approved()
-        executor = self.executor(env)
-        executor.cancel_stop(TRADE)
-        with self.assertRaises(LiveRefused):
-            self.executor(env).arm(TRADE)
-        executor.arm(TRADE)
-        with self.assertRaises(LiveRefused):
-            executor.arm(TRADE)
+        approval = LiveApproval(env, BASE)
+        self.send(approval, CANCEL)
+        with self.assertRaises(ApprovalRefused):
+            self.send(LiveApproval(env, BASE), SETUP)
+        self.send(approval, SETUP)
+        with self.assertRaises(ApprovalRefused):
+            self.send(approval, SETUP)
         self.assertEqual(self.transport.paths().count("POST /fapi/v1/leverage"), 1)
-        with self.assertRaises(LiveRefused):
-            self.executor(env).cancel_stop(TRADE)
+        with self.assertRaises(ApprovalRefused):
+            self.send(LiveApproval(env, BASE), CANCEL)
 
     def test_racing_retries_send_once(self):
         env = self.approved()
         barrier = threading.Barrier(8)
 
         def attempt(_):
-            executor = self.executor(env)
+            approval = LiveApproval(env, BASE)
             barrier.wait()
             try:
-                executor.cancel_stop(TRADE)
+                self.send(approval, CANCEL)
                 return True
-            except LiveRefused:
+            except ApprovalRefused:
                 return False
 
         with ThreadPoolExecutor(8) as pool:

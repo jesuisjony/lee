@@ -10,10 +10,16 @@ Every rule here mirrors the study playbook (see research/) so that replay reprod
 from __future__ import annotations
 
 import json
+import math
 import re
 import statistics
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
+
+ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
 MIN = 60_000
 HOUR = 60 * MIN
@@ -42,6 +48,8 @@ class Limits:
     max_open: int = 1
     pause_loss_streak: int = 3
     pause_drawdown_pts: float = 10.0
+    pause_daily_loss_usd: float | None = None
+    pause_weekly_loss_usd: float | None = None
     gate_min_n: int | None = None
     gate_median_net_pct: float | None = None
     gate_win_rate_pct: float | None = None
@@ -49,13 +57,26 @@ class Limits:
     relisting_lookback_min: int = HOLD_MIN
 
     @classmethod
-    def from_env(cls, env) -> "Limits":
+    def from_env(cls, env, *, strict: bool = False) -> "Limits":
+        def risk(name, cast, default=None):
+            try:
+                value = cast(env.get(name, ""))
+                if value > 0 and math.isfinite(value):
+                    return value
+            except (TypeError, ValueError, OverflowError):
+                pass
+            if strict:
+                raise ValueError(f"{name} must be a positive finite {cast.__name__}")
+            return default
+
         d = cls()
         return cls(
             relisting_lookback_min=_num(env, "LISTINGS_RELISTING_LOOKBACK_MIN", int, d.relisting_lookback_min),
-            max_open=_num(env, "LISTINGS_MAX_OPEN", int, d.max_open),
-            pause_loss_streak=_num(env, "LISTINGS_PAUSE_LOSS_STREAK", int, d.pause_loss_streak),
-            pause_drawdown_pts=_num(env, "LISTINGS_PAUSE_DRAWDOWN_PTS", float, d.pause_drawdown_pts),
+            max_open=risk("LISTINGS_MAX_OPEN", int, d.max_open),
+            pause_loss_streak=risk("LISTINGS_PAUSE_LOSS_STREAK", int, d.pause_loss_streak),
+            pause_drawdown_pts=risk("LISTINGS_PAUSE_DRAWDOWN_PTS", float, d.pause_drawdown_pts),
+            pause_daily_loss_usd=risk("LISTINGS_PAUSE_DAILY_LOSS_USD", float),
+            pause_weekly_loss_usd=risk("LISTINGS_PAUSE_WEEKLY_LOSS_USD", float),
             gate_min_n=_num(env, "LISTINGS_GATE_MIN_N", int, d.gate_min_n),
             gate_median_net_pct=_num(env, "LISTINGS_GATE_MEDIAN_NET_PCT", float, d.gate_median_net_pct),
             gate_win_rate_pct=_num(env, "LISTINGS_GATE_WIN_RATE_PCT", float, d.gate_win_rate_pct),
@@ -264,6 +285,30 @@ def pause_reason(nets_by_exit: list[float], limits: Limits = Limits()) -> str | 
         return "paused_loss_streak"
     if nets_by_exit and sum(nets_by_exit) <= -abs(limits.pause_drawdown_pts):
         return "paused_drawdown"
+    return None
+
+
+def realized_loss_pause(done_by_exit: list[dict], as_of_ms: int, limits: Limits) -> str | None:
+    if limits.pause_daily_loss_usd is None and limits.pause_weekly_loss_usd is None:
+        return None
+    today = datetime.fromtimestamp(as_of_ms / 1000, ART).date()
+    start = today - timedelta(days=today.weekday()) if limits.pause_weekly_loss_usd else today
+    daily_floor = -Decimal(str(limits.pause_daily_loss_usd)) if limits.pause_daily_loss_usd else None
+    weekly_floor = -Decimal(str(limits.pause_weekly_loss_usd)) if limits.pause_weekly_loss_usd else None
+    daily = weekly = Decimal(0)
+    for trade in done_by_exit:
+        day = datetime.fromtimestamp(trade["exit_ms"] / 1000, ART).date()
+        if day < start or trade["exit_ms"] > as_of_ms:
+            continue
+        notional = Decimal(str(trade["qty"])) * Decimal(str(trade["entry_px"]))
+        pnl = notional * Decimal(str(trade["net_pct"])) / 100
+        weekly += pnl
+        if weekly_floor is not None and weekly <= weekly_floor:
+            return "paused_weekly_loss"
+        if day == today:
+            daily += pnl
+            if daily_floor is not None and daily <= daily_floor:
+                return "paused_daily_loss"
     return None
 
 

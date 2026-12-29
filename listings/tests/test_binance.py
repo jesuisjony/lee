@@ -1,5 +1,6 @@
-"""BinanceFuturesExecutor against the mock Whale venue."""
+"""BinanceFuturesExecutor against the mock futures API."""
 
+import hmac
 import json
 import random
 import unittest
@@ -11,19 +12,21 @@ from listings.core import HOLD_MIN, MIN
 from listings.executors import (BinanceError, BinanceFuturesExecutor, LiveRefused, SkipEntry, StopFailed, client_id,
                                 live_config)
 from listings.latency import Recorder
-from listings.mock_fapi import SYM, MockWhale
+from listings.mock_fapi import SYM, MockWhale, env_for
+from listings.whale_mcp import LiveWhaleMCP
 from listings.mock_fapi import FakeAccount as Exchange
 
 from .fakes import T0, Transport
 
-ENV = {"LISTINGS_HARD_MAX_USD_PER_TRADE": "20", "LISTINGS_HARD_MAX_USD_TOTAL": "50"}
+ENV = env_for("http://127.0.0.1:0")
+del ENV["BINANCE_FUTURES_BASE_URL"]
 TRADE = {"id": "174", "symbol": "BTW", "entry_ms": T0, "entry_px": 0.12345, "qty": 162.0}
 
 
 def executor(exchange, env=ENV, **kw):
     t = Transport(exchange)
     sleeps = []
-    e = BinanceFuturesExecutor(env, venue=MockWhale(transport=t), sleep=sleeps.append, clock_ms=lambda: 1591702613943,
+    e = BinanceFuturesExecutor(env, transport=t, sleep=sleeps.append, clock_ms=lambda: 1591702613943,
                                rng=random.Random(7), **kw)
     return e, t, sleeps
 
@@ -38,13 +41,13 @@ def open_short(e, trade=TRADE):
 class VenueContract(unittest.TestCase):
     @patch("listings.whale_mcp.subprocess.run")
     def test_local_mcp_uses_live_mode_with_an_isolated_environment(self, run):
-        e = BinanceFuturesExecutor({**ENV, "LISTINGS_LIVE": "true", "LISTINGS_WHALE_LIVE_COMMAND": "mock-whale"})
+        e = LiveWhaleMCP("mock-whale", ex.TESTNET_URL)
         payload = MockWhale(transport=Transport(Exchange())).call("position_mode")
         result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
         init = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-03-26"}}
         reply = {"jsonrpc": "2.0", "id": 2, "result": result}
         run.return_value.stdout = json.dumps(init) + "\n" + json.dumps(reply)
-        e.require_one_way()
+        self.assertEqual(e.call("position_mode"), payload)
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ["mock-whale"])
         self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "PATH", "BINANCE_FUTURES_API_URL"})
@@ -53,25 +56,33 @@ class VenueContract(unittest.TestCase):
         self.assertEqual(request["params"], {"name": "binance_perp", "arguments": {
             "action": "position_mode", "mode": "live"}})
 
-    def test_entry_and_protection_match_whale_inputs(self):
-        e, _, _ = executor(Exchange())
-        open_short(e)
-        entry, stop = e.venue.calls[-2:]
-        self.assertEqual(entry, dict(action="order", symbol=SYM, side="SELL", type="MARKET", quantity="162",
-                                     newClientOrderId=client_id("174", "o"), reduceOnly=False, leverage=1))
-        self.assertEqual(stop, dict(action="algo_order", symbol=SYM, side="BUY", type="STOP_MARKET", quantity="162",
-                                    clientAlgoId=client_id("174", "s"), reduceOnly=True, triggerPrice="0.1481"))
-
-    def test_no_exchange_authentication_in_any_request(self):
+    def test_entry_and_protection_match_direct_inputs(self):
         e, t, _ = executor(Exchange())
         open_short(e)
-        e.close(TRADE, T0, "manual")
-        self.assertTrue(t.requests)
+        entry, stop = [r["params"] for r in t.requests[-2:]]
+        self.assertEqual((entry["symbol"], entry["side"], entry["type"], entry["quantity"],
+                          entry["newClientOrderId"], entry["reduceOnly"]),
+                         (SYM, "SELL", "MARKET", "162", client_id("174", "o"), "false"))
+        self.assertEqual((stop["symbol"], stop["side"], stop["type"], stop["quantity"],
+                          stop["clientAlgoId"], stop["reduceOnly"], stop["triggerPrice"]),
+                         (SYM, "BUY", "STOP_MARKET", "162", client_id("174", "s"), "true", "0.1481"))
+
+    def test_unattended_entry_stop_and_flatten_sign_only_private_requests(self):
+        e, t, _ = executor(Exchange(), dict(ENV, BINANCE_FUTURES_BASE_URL="https://venue.invalid"))
+        open_short(e)
+        e.close(TRADE, T0, "flatten")
+        self.assertEqual(t.paths().count("POST /fapi/v1/order"), 2)
+        self.assertIn("POST /fapi/v1/algoOrder", t.paths())
+        self.assertIn("DELETE /fapi/v1/algoOrder", t.paths())
         for request in t.requests:
-            self.assertNotIn("X-MBX-APIKEY", request["headers"])
-            self.assertTrue({"timestamp", "signature", "recvWindow"}.isdisjoint(request["params"]))
-        for call in e.venue.calls:
-            self.assertTrue({"apiKey", "apiSecret", "signature", "timestamp", "recvWindow"}.isdisjoint(call))
+            if request["path"] in ("/fapi/v1/exchangeInfo", "/fapi/v1/premiumIndex", "/fapi/v1/time"):
+                self.assertNotIn("X-MBX-APIKEY", request["headers"])
+                self.assertTrue({"timestamp", "signature", "recvWindow"}.isdisjoint(request["params"]))
+                continue
+            self.assertEqual(request["headers"]["X-MBX-APIKEY"], ENV["BINANCE_FUTURES_API_KEY"])
+            query, mac = request["query"].split("&signature=")
+            self.assertIn("timestamp", request["params"])
+            self.assertEqual(mac, hmac.digest(ENV["BINANCE_FUTURES_API_SECRET"].encode(), query.encode(), "sha256").hex())
 
 
 class Gate(unittest.TestCase):
@@ -79,24 +90,51 @@ class Gate(unittest.TestCase):
         self.assertEqual(live_config(ENV).base_url, "https://testnet.binancefuture.com")
 
     def test_mainnet_needs_listings_live(self):
-        main = {**ENV, "BINANCE_FUTURES_BASE_URL": "https://fapi.binance.com"}
+        main = dict(ENV, BINANCE_FUTURES_BASE_URL="https://fapi.binance.com")
+        del main["LISTINGS_LIVE"]
         with self.assertRaises(LiveRefused):
             BinanceFuturesExecutor(main)
         with self.assertRaises(LiveRefused):
             BinanceFuturesExecutor({**main, "LISTINGS_LIVE": "1"})
         self.assertEqual(live_config({**main, "LISTINGS_LIVE": "true"}).base_url, "https://fapi.binance.com")
 
-    def test_live_requires_explicit_opt_in_and_a_separate_command(self):
+    def test_plain_http_is_for_loopback_only(self):
         with self.assertRaises(LiveRefused):
-            BinanceFuturesExecutor({**ENV, "LISTINGS_WHALE_LIVE_COMMAND": "unused"})
-        with self.assertRaises(LiveRefused):
-            BinanceFuturesExecutor({**ENV, "LISTINGS_LIVE": "true"})
-        cfg = live_config(ENV)
-        self.assertFalse(hasattr(cfg, "api_key"))
-        self.assertFalse(hasattr(cfg, "api_secret"))
+            BinanceFuturesExecutor(dict(ENV, BINANCE_FUTURES_BASE_URL="http://127.0.0.1@venue.invalid"))
+
+    def test_live_requires_opt_in_and_credentials(self):
+        for key in ("LISTINGS_LIVE", "BINANCE_FUTURES_API_KEY", "BINANCE_FUTURES_API_SECRET"):
+            for value in (None, "", " "):
+                env = dict(ENV, LISTINGS_WHALE_LIVE_COMMAND="unused")
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(LiveRefused):
+                    BinanceFuturesExecutor(env)
+
+    def test_every_live_limit_is_required_positive_and_finite(self):
+        for key in ENV:
+            if not key.startswith("LISTINGS_") or key == "LISTINGS_LIVE":
+                continue
+            for value in (None, "", " ", "bad", "0", "-1", "inf", "-inf", "NaN"):
+                env = dict(ENV)
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(LiveRefused):
+                    BinanceFuturesExecutor(env)
+
+    def test_account_max_open(self):
+        other = dict(symbol="AUSDT", positionAmt="-1", notional="-1")
+        e, t, _ = executor(Exchange(positions=[other]), dict(ENV, LISTINGS_MAX_OPEN="1"))
+        with self.assertRaisesRegex(SkipEntry, "max_open"):
+            e.prepare(TRADE)
+        self.assertNotIn("POST /fapi/v1/order", t.paths())
 
     def test_caps_default_to_the_env_ceilings_and_cannot_be_raised(self):
-        cfg = live_config(ENV)
+        cfg = live_config({k: v for k, v in ENV.items() if not k.startswith("LISTINGS_MAX_") and k != "LISTINGS_LIVE"})
         self.assertEqual((cfg.max_usd_per_trade, cfg.max_usd_total), (20.0, 50.0))
         self.assertEqual(live_config({**ENV, "LISTINGS_MAX_USD_PER_TRADE": "10"}).max_usd_per_trade, 10.0)
         for k, v in (("LISTINGS_MAX_USD_PER_TRADE", "21"), ("LISTINGS_MAX_USD_TOTAL", "51"), ("LISTINGS_MAX_USD_PER_TRADE", "0")):
@@ -367,7 +405,9 @@ class RateLimits(unittest.TestCase):
         e, t, _ = executor(x)
         with self.assertRaises(BinanceError) as cm:
             e.require_one_way()
-        self.assertNotIn("signature", t.requests[-1]["params"])
+        self.assertNotIn(t.requests[-1]["params"]["signature"], str(cm.exception))
+        self.assertNotIn(ENV["BINANCE_FUTURES_API_SECRET"], str(cm.exception))
+        self.assertNotIn(ENV["BINANCE_FUTURES_API_KEY"], str(cm.exception))
         self.assertNotIn("Invalid API-key", str(cm.exception))
 
 

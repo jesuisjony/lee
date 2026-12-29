@@ -80,11 +80,12 @@ def backfill(store: Store, since: str, env) -> dict:
 def build_executors(market: Market, choice: str, env, store: Store | None = None) -> dict:
     """Paper is always present, so paper positions keep being managed next to a live run."""
     command = env.get("LISTINGS_WHALE_COMMAND", "").strip()
+    live = BinanceFuturesExecutor(env) if choice == "binance" else None
     usd = hard_caps(env)[0]
     paper = WhalePaperExecutor(market, command, usd=usd, store=store) if command else PaperExecutor(market, usd=usd)
     executors = {"paper": paper}
-    if choice == "binance":
-        executors["binance"] = BinanceFuturesExecutor(env)
+    if live is not None:
+        executors["binance"] = live
     return executors
 
 
@@ -208,7 +209,7 @@ def main(argv=None, env=None) -> int:
             rep = latency.report(store.stamps())
             print(json.dumps(rep, indent=1) if args.json else latency.format_report(rep))
         else:
-            rep = engine.report(store, args.executor, core.Limits.from_env(os.environ))
+            rep = engine.report(store, args.executor, core.Limits.from_env(env))
             print(json.dumps(rep, default=str, indent=1) if args.json else format_report(rep))
     except (LiveRefused, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
